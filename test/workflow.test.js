@@ -33,7 +33,7 @@ function node(script, args, { cwd, home, input, env = {} }) {
 }
 const decision = (r) => r.json && r.json.hookSpecificOutput && r.json.hookSpecificOutput.permissionDecision;
 
-const SPEC = (status, intent = 'Export filtered rows as CSV.') => `---
+const SPEC = (status, intent = 'Export filtered rows as CSV.', log) => `---
 title: 'PROJ-7 export'
 status: '${status}' # draft | ready-for-dev | in-progress | in-review | done
 route: 'dispatch'
@@ -49,7 +49,7 @@ route: 'dispatch'
 
 ## Tasks & Acceptance
 - [ ] \`api/app.py\` -- add export
-`;
+${log === undefined ? '' : `\n## Review Triage Log\n\n<!-- Append-only. -->\n${log}\n## Design Notes\n`}`;
 
 // A small monorepo: JS front end (turbo), Python API, BMAD installed, e2e tests, a migration.
 function fixture() {
@@ -121,7 +121,7 @@ test('install merges hooks without touching the user\'s own, and uninstall remov
   assert.strictEqual(st.hooks.PreToolUse.length, 2);
   assert.strictEqual(st.hooks.SubagentStop[0].matcher, 'story-builder');
   for (const f of ['skills/story/SKILL.md', 'skills/story-init/SKILL.md', 'agents/story-builder.md', 'agents/story-explainer.md',
-    'agents/story-reporter.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/templates/pr-body.md']) {
+    'agents/story-reporter.md', 'agents/ponytail-reviewer.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/lib/review.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/templates/pr-body.md']) {
     assert.ok(fs.existsSync(path.join(dir, f)), f);
   }
   assert.ok(fs.existsSync(path.join(dir, 'settings.json.bdw-backup')));
@@ -352,4 +352,88 @@ test('format hook reports lint errors and skips missing tools', () => {
   assert.strictEqual(r.code, 2);
   assert.match(r.err, /E999 bad code in app.py/);
   assert.strictEqual(run('apps/web/src/App.tsx').code, 0, 'no rule for this file');
+});
+
+test('review plan: reuses BMAD\'s build review and sizes /code-review to the change', () => {
+  const f = fixture();
+  const { cfg } = initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'true' }]);
+  assert.strictEqual(cfg.review.smallDiff.maxLines, 150);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
+  write(f.root, SPEC_REL, SPEC('ready-for-dev'));
+  approve(f);
+  const status = () => node(CLI, ['status', 'PROJ-7'], { cwd: f.root, home: f.home }).json;
+  const gate = () => node(hook('gate'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, hook_event_name: 'Stop' } });
+  const LOG = '| finding | verdict | evidence |\n|---|---|---|\n| off by one | high | patched |\n| unused import | false | it is used |\n';
+  assert.strictEqual(status().review, null, 'no review plan before the story is built');
+
+  // Built, but the gate has not seen it yet: BMAD's review cannot be matched to the code.
+  write(f.root, 'services/api/app.py', 'x = 2\n');
+  write(f.root, SPEC_REL, SPEC('done', undefined, LOG));
+  let r = status().review;
+  assert.strictEqual(r.changedSinceBuild, null);
+  assert.strictEqual(r.rerunBmadReview, true);
+
+  // The build session ends: the gate remembers the code as built.
+  assert.strictEqual(gate().out, '');
+  r = status().review;
+  assert.strictEqual(r.changedSinceBuild, false);
+  assert.strictEqual(r.rerunBmadReview, false);
+  assert.strictEqual(r.bmadTriageRows, 2);
+  assert.strictEqual(r.codeReviewLevel, 'medium');
+  assert.match(r.codeReviewReason, /small change/);
+
+  // Workflow files and spec edits are not code.
+  write(f.root, '.story/PROJ-7/notes.md', 'notes\n');
+  write(f.root, SPEC_REL, SPEC('done', undefined, LOG + '| late note | low | ignored |\n'));
+  r = status().review;
+  assert.strictEqual(r.rerunBmadReview, false);
+  assert.strictEqual(r.bmadTriageRows, 3);
+
+  // Code changes after the build: BMAD reviews again. A later gate pass does not move the record.
+  write(f.root, 'services/api/app.py', 'x = 3\n');
+  assert.strictEqual(gate().out, '');
+  r = status().review;
+  assert.strictEqual(r.changedSinceBuild, true);
+  assert.strictEqual(r.rerunBmadReview, true);
+  assert.match(r.bmadReason, /changed after BMAD built/);
+  write(f.root, 'services/api/app.py', 'x = 2\n');
+  assert.strictEqual(status().review.rerunBmadReview, false);
+
+  // A spec with no triage log gives no sign the build review ran.
+  write(f.root, SPEC_REL, SPEC('done'));
+  assert.strictEqual(status().review.rerunBmadReview, true);
+  write(f.root, SPEC_REL, SPEC('done', undefined, LOG));
+
+  // Sensitive files and large changes get the high level.
+  write(f.root, 'services/api/Auth_helpers.py', 'y = 1\n');
+  r = status().review;
+  assert.strictEqual(r.codeReviewLevel, 'high');
+  assert.match(r.codeReviewReason, /sensitive files \(services\/api\/Auth_helpers.py\)/);
+  fs.rmSync(path.join(f.root, 'services/api/Auth_helpers.py'));
+  write(f.root, 'services/api/migrations/0002_more.sql', 'alter table t add c int;\n');
+  assert.strictEqual(status().review.codeReviewLevel, 'high');
+  fs.rmSync(path.join(f.root, 'services/api/migrations/0002_more.sql'));
+  write(f.root, 'services/api/big.py', 'z = 1\n'.repeat(200));
+  r = status().review;
+  assert.strictEqual(r.codeReviewLevel, 'high');
+  assert.match(r.codeReviewReason, /over the small-change limit/);
+  fs.rmSync(path.join(f.root, 'services/api/big.py'));
+  assert.strictEqual(status().review.codeReviewLevel, 'medium');
+});
+
+test('the built record is not written once the review has started', () => {
+  const f = fixture();
+  initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'true' }]);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
+  write(f.root, SPEC_REL, SPEC('ready-for-dev'));
+  approve(f);
+  write(f.root, 'services/api/app.py', 'x = 2\n');
+  write(f.root, SPEC_REL, SPEC('done', undefined, ''));
+  write(f.root, '.story/PROJ-7/review.md', '# review\n');
+  node(hook('gate'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, hook_event_name: 'Stop' } });
+  const r = node(CLI, ['status', 'PROJ-7'], { cwd: f.root, home: f.home }).json.review;
+  assert.strictEqual(r.changedSinceBuild, null);
+  assert.strictEqual(r.rerunBmadReview, true);
 });

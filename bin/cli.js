@@ -7,6 +7,7 @@ const c = require('../lib/common');
 const s = require('../lib/spec');
 const { detect, findPonytail } = require('../lib/detect');
 const inst = require('../lib/install');
+const review = require('../lib/review');
 
 const HELP = `bmad-dev-workflow: Jira story to pull request for BMAD v6 projects in Claude Code
 
@@ -107,6 +108,7 @@ function cmdInit(a) {
   }
 
   const pony = findPonytail(root);
+  const rc = review.reviewConfig({ config: current });
   console.log(`${wrote ? 'Wrote' : 'Kept existing'} project config: ${cfgPath}${wrote ? '' : '   (use --force to re-detect)'}
 BMAD override _bmad/custom/bmad-build.user.toml: ${toml}
 .story/ added to this clone's git exclude list (nothing is committed).
@@ -120,6 +122,7 @@ What the gate will run (edit the config file to change any of this):
   frozen tests   :${((current.frozenTests || {}).commands || []).map((k) => `\n    - ${k.run}   [in ${k.cwd}]`).join('') || ' (none)'}
   protected      : ${(current.protected || []).join(', ') || '(none)'}
   PR template    : ${current.prTemplate || '(none: the built-in format is used)'}
+  /code-review   : medium for a change of up to ${rc.smallDiff.maxLines} lines in ${rc.smallDiff.maxFiles} files that touches nothing sensitive, otherwise high
   Ponytail review: ${pony.found ? `found (${pony.invoke})` : 'NOT installed. Install it yourself; the review step will tell you when it is missing.'}
 ${notes.length ? `\nCheck these:\n${notes.map((n) => `  - ${n}`).join('\n')}\n` : ''}`);
 }
@@ -139,7 +142,7 @@ function storyStatus(ctx, key) {
   } else if (spec.status === 'draft') {
     phase = 'A'; next = 'Spec is a draft: resume bmad-build to finish it, then critique, visual guide and human approval.';
   } else if (spec.status === 'done') {
-    phase = 'C'; next = has('pr-url.txt') ? 'PR already opened for this story.' : 'Built: run the four reviewers, the brief report, the human review, then the PR.';
+    phase = 'C'; next = has('pr-url.txt') ? 'PR already opened for this story.' : 'Built: run the reviews, the brief report, the human review, then the PR.';
   } else if (approval !== 'valid') {
     phase = 'A'; next = `Spec is "${spec.status}" but the human approval is ${approval}: the user must run "bdw approve ${key}" in their own terminal.`;
   } else {
@@ -164,6 +167,7 @@ function storyStatus(ctx, key) {
     prTemplate: ctx.config.prTemplate || path.join(__dirname, '..', 'templates', 'pr-body.md'),
     bmad: ctx.config.bmad,
     ponytail: findPonytail(ctx.root),
+    review: phase === 'C' ? review.reviewPlan(ctx, key, spec) : null,
     phase,
     next,
   };

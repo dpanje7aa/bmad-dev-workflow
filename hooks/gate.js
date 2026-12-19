@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const c = require('../lib/common');
 const s = require('../lib/spec');
+const review = require('../lib/review');
 
 function changedFiles(ctx, base) {
   const tracked = c.gitLines(ctx.root, 'diff', '--name-only', base);
@@ -41,6 +42,11 @@ function main() {
   const specs = s.findSpecs(ctx, ctx.key);
   const spec = specs[0] || null;
   const approval = s.approvalState(ctx, ctx.key, spec);
+  // First stop on a built story: remember the code BMAD built and reviewed, so
+  // the review phase can tell whether BMAD's review still applies to it.
+  if (event === 'Stop' && spec && spec.status === 'done') {
+    try { review.recordBuilt(ctx, ctx.key, base); } catch { /* best effort */ }
+  }
   const okFile = path.join(ctx.stateDir, 'gate', `${ctx.branch.replace(/[^A-Za-z0-9._-]/g, '_')}.ok`);
   const sig = signature(ctx, base, [spec && spec.status, approval, isBuilder].join('|'));
   try { if (fs.readFileSync(okFile, 'utf8').trim() === sig) process.exit(0); } catch { /* not passed yet */ }

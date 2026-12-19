@@ -6,7 +6,8 @@ BMAD's own `bmad-build` skill does the core work: it reads the repo, writes a sp
 
 - **A bridge from Jira.** `/story PROJ-123` pulls the story and saves it word for word as the build's intent.
 - **Gates the agent cannot talk past.** BMAD's approval and "done" rules are instructions in a prompt. Here they are hooks: no source edit until *you* approve the spec, no "done" until checks pass, no editing the tests that define done.
-- **A model for each job.** Opus writes and critiques the spec, writes the acceptance tests and reviews. Sonnet builds. Haiku explains and reports.
+- **A model for each job.** Opus writes and critiques the spec, writes the acceptance tests and reviews. Sonnet builds and runs the Ponytail review. Haiku explains and reports.
+- **Review sized to the change.** BMAD's review is not run twice on the same code, and a small low-risk change gets a lighter `/code-review` than a migration.
 - **Two things to read.** A visual guide of the story and spec before you approve, and a brief report after the reviewers finish.
 
 It never installs BMAD or Ponytail. Those are your installs; the workflow uses them.
@@ -19,7 +20,7 @@ You type `/story PROJ-123` three times, with `/clear` between. Files on disk car
 |---|---|---|---|
 | **A. Spec** | Story pulled from Jira → `.story/PROJ-123/intent.md`. Branch `story/PROJ-123-…`. `bmad-build` writes the spec. `spec-critic` checks it against the story and the code. `story-explainer` writes `.story/PROJ-123/guide.html`. | Opus (session), Opus critic, Haiku guide | Answer BMAD's questions. Read the guide and the spec. Run `bdw approve PROJ-123` **in your own terminal**. Choose "Approve and stop". |
 | **B. Build** | `acceptance-writer` writes failing tests; they are committed and tagged `frozen/<branch>`. `bmad-build` resumes and hands the work to `story-builder`. A hook refuses to let the builder finish while lint, types, affected tests or the frozen tests fail. | Opus tests, Sonnet builder (high effort) | Check each test fails for the right reason. |
-| **C. Review and PR** | Four reviewers, report only: `bmad-code-review`, Claude Code `/code-review` and `/security-review`, Ponytail review. One merged findings table. `story-reporter` writes a brief report. `pr-scribe` drafts the PR text. Draft PR opened, Jira updated. | Opus reviews, Haiku report and PR text | Decide which findings to fix. Do your own review. Write "Why" and "What changed". Confirm the push and the Jira update. |
+| **C. Review and PR** | Reviews, report only: BMAD's review from the build (run again only if the code changed since), Claude Code `/code-review` and `/security-review`, Ponytail review. One merged findings table. `story-reporter` writes a brief report. `pr-scribe` drafts the PR text. Draft PR opened, Jira updated. | Opus reviews, Sonnet for Ponytail, Haiku report and PR text | Decide which findings to fix. Do your own review. Write "Why" and "What changed". Confirm the push and the Jira update. |
 
 ## Requirements
 
@@ -46,7 +47,7 @@ git clone https://github.com/dpanje7aa/bmad-dev-workflow.git
 node bmad-dev-workflow/bin/cli.js install
 ```
 
-This copies two skills (`/story`, `/story-init`), six agents and the hook scripts into `~/.claude`, and registers the hooks in `~/.claude/settings.json` (a backup is kept as `settings.json.bdw-backup`). Use `--claude-dir DIR` to install somewhere else, for example one project's `.claude` folder.
+This copies two skills (`/story`, `/story-init`), seven agents and the hook scripts into `~/.claude`, and registers the hooks in `~/.claude/settings.json` (a backup is kept as `settings.json.bdw-backup`). Use `--claude-dir DIR` to install somewhere else, for example one project's `.claude` folder.
 
 To type `bdw` instead of the long path:
 
@@ -112,10 +113,20 @@ It prints the part of the spec you are approving (the `<frozen-after-approval>` 
 | `story-explainer` | Haiku 5.5 · medium | Writes the visual guide (`guide.html`) |
 | `acceptance-writer` | Opus 5.5 · high | Writes failing acceptance tests before any code |
 | `story-builder` | Sonnet 5.5 · high | Implements the approved spec |
+| `ponytail-reviewer` | Sonnet 5.5 · high, report only | Runs your Ponytail review skill on the change |
 | `story-reporter` | Haiku 5.5 · medium | Writes the brief post-review report (`report.md`) |
 | `pr-scribe` | Haiku 5.5 · medium | Drafts the PR description (`pr.md`) |
 
 Run your main session on Opus 5.5 at high effort: BMAD's reviewers inherit the session's model.
+
+## How much review a change gets
+
+Session C does not run every reviewer at full strength on every story. `bdw status KEY` shows the decision and its reason under `review`, and `/story` tells you before it starts. You can always ask for more.
+
+- **BMAD's review.** `bmad-build` reviews the code during the build and logs every finding in the spec's `## Review Triage Log`. Session C reads that log. It runs `bmad-code-review` again only if the code changed after the build, or if it cannot tell (no record of the built code, or no log in the spec).
+- **`/code-review`.** `medium` for a change of up to 150 lines in up to 8 files that touches nothing sensitive, `high` otherwise. Sensitive means a protected file, a path containing a word such as `auth`, `token` or `payment`, or a file such as a migration, SQL file, Dockerfile, lockfile or CI config. The limits and lists are under `review` in the project config.
+- **`/security-review`.** Always runs.
+- **Ponytail review.** Always runs, on Sonnet, through the `ponytail-reviewer` agent.
 
 ## The project config
 
@@ -136,6 +147,8 @@ Run your main session on Opus 5.5 at high effort: BMAD's reviewers inherit the s
   "frozenTests": { "enforce": true, "commands": [{ "match": ["**/*.spec.ts"], "cwd": "apps/web", "run": "pnpm exec playwright test {files}" }] },
   // existing files matching these cannot be changed by the agent
   "protected": ["apps/web/e2e/**", "services/api/migrations/**", ".github/workflows/**"],
+  // when /code-review runs at medium instead of high
+  "review": { "smallDiff": { "maxLines": 150, "maxFiles": 8 }, "sensitiveWords": ["auth", "token", "payment"], "sensitiveGlobs": ["**/*.sql", "**/migrations/**"] },
   "timeouts": { "checkSeconds": 900, "formatSeconds": 60 }
 }
 ```
@@ -149,7 +162,8 @@ Tested (`npm test`, plus runs in Claude Code 2.1.353):
 - the installer, including merging into an existing `settings.json` and a clean uninstall
 - tooling detection on a sample monorepo (Turborepo, pnpm, a Python API, Playwright, BMAD 6.12.4)
 - every hook decision: the approval block, protected files, frozen tests, shell commands, Jira writes, a red and a green gate, tampering through the shell
-- in real Claude Code: `/story` loads and reads the story state, all six agents are recognised, and the approval hook blocks an edit
+- the review sizing: reusing BMAD's build review, running it again after a code change, and `medium` or `high` for `/code-review`
+- in real Claude Code: `/story` loads and reads the story state, the agents are recognised, the approval hook blocks an edit, and `ponytail-reviewer` runs on Sonnet and invokes a review skill (tested with a stand-in skill, not the real Ponytail)
 - the spec format, statuses, checkpoint options and override file were read from BMAD's v6.12.4 source
 
 Not yet tested: a full story against a real BMAD install, a real Jira and a real repo. Treat your first story as the test, on something small. Things to watch on that run:
@@ -157,7 +171,8 @@ Not yet tested: a full story against a real BMAD install, a real Jira and a real
 - that BMAD honours the override and builds with `story-builder` (the subagent's transcript shows its model)
 - that the detected check commands are the right ones and fast enough
 - whether `/story` can start `/code-review` and `/security-review` itself, or asks you to type them
-- how long four reviewers take
+- that BMAD fills the spec's Review Triage Log, so session C can reuse it
+- how long the reviewers take, and what `/cost` shows for each session
 
 ## Limits worth knowing
 
@@ -165,7 +180,7 @@ Not yet tested: a full story against a real BMAD install, a real Jira and a real
 - Claude Code overrides a blocking Stop hook after 8 blocks in a row with no tool call in between.
 - Hooks do not run in `claude -p --bare` sessions.
 - If subagents run in the background in your setup and the flow feels disjointed, set `"env": {"CLAUDE_CODE_FORK_SUBAGENT": "0"}` in your Claude Code settings so the session waits for each one.
-- Four reviewers always find something. Fix what is wrong; do not fix everything.
+- Reviewers always find something. Fix what is wrong; do not fix everything.
 
 ## Uninstall
 
