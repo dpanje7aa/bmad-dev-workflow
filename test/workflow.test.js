@@ -120,7 +120,7 @@ test('install merges hooks without touching the user\'s own, and uninstall remov
   assert.strictEqual(st.hooks.Stop.length, 2);
   assert.strictEqual(st.hooks.PreToolUse.length, 2);
   assert.strictEqual(st.hooks.SubagentStop[0].matcher, 'story-builder');
-  for (const f of ['skills/story/SKILL.md', 'skills/story-init/SKILL.md', 'agents/story-builder.md', 'agents/story-explainer.md',
+  for (const f of ['skills/story/SKILL.md', 'skills/story-init/SKILL.md', 'skills/story-worktree/SKILL.md', 'agents/story-builder.md', 'agents/story-explainer.md',
     'agents/story-reporter.md', 'agents/ponytail-reviewer.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/lib/review.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/templates/pr-body.md']) {
     assert.ok(fs.existsSync(path.join(dir, f)), f);
   }
@@ -436,4 +436,178 @@ test('the built record is not written once the review has started', () => {
   const r = node(CLI, ['status', 'PROJ-7'], { cwd: f.root, home: f.home }).json.review;
   assert.strictEqual(r.changedSinceBuild, null);
   assert.strictEqual(r.rerunBmadReview, true);
+});
+
+test('worktree: one per story, with the local files a fresh checkout lacks', () => {
+  const f = fixture();
+  const { cfg } = initProject(f);
+  assert.deepStrictEqual(cfg.worktree.setup, [{ cwd: '.', run: 'pnpm install --frozen-lockfile' }]);
+  assert.deepStrictEqual(cfg.worktree.copy, ['_bmad', '.claude']);
+  write(f.root, '.claude/settings.local.json', '{}\n'); // untracked, local-only
+  const cli = (args, cwd = f.root) => node(CLI, args, { cwd, home: f.home });
+
+  // No worktree yet: /story is told to send the user to /story-worktree first.
+  let st = cli(['status', 'PROJ-7']).json;
+  assert.strictEqual(st.needsWorktree, true);
+  assert.match(st.next, /story-worktree PROJ-7/);
+
+  const made = cli(['worktree', 'proj-7', '--slug', 'Export filtered rows as CSV!']).json;
+  assert.strictEqual(made.created, true);
+  assert.strictEqual(made.branch, 'story/PROJ-7-export-filtered-rows-as-csv');
+  assert.strictEqual(made.path, path.join(f.root, '.claude/worktrees/PROJ-7'));
+  assert.ok(made.copied.includes('_bmad/custom/bmad-build.user.toml'), 'BMAD override is copied in');
+  assert.ok(made.copied.includes('.claude/settings.local.json'));
+  assert.ok(!made.copied.some((x) => x.startsWith('.claude/worktrees')));
+  assert.ok(fs.existsSync(path.join(made.path, 'services/api/app.py')), 'tracked files are checked out');
+  assert.strictEqual(sh(made.path, 'git branch --show-current').trim(), made.branch);
+  assert.strictEqual(sh(f.root, 'git status --porcelain'), '?? .claude/settings.local.json\n', 'the nested worktree is not shown as untracked');
+  assert.strictEqual(sh(made.path, 'git status --porcelain'), '?? .claude/settings.local.json\n');
+
+  // Idempotent, and PROJ-70 is a different story.
+  const again = cli(['worktree', 'PROJ-7']).json;
+  assert.strictEqual(again.created, false);
+  assert.strictEqual(again.path, made.path);
+  assert.strictEqual(cli(['status', 'PROJ-70']).json.needsWorktree, true);
+
+  // From the main checkout, status points into the worktree; inside it, the story runs as usual.
+  st = cli(['status', 'PROJ-7']).json;
+  assert.strictEqual(st.enterWorktree, made.path);
+  st = cli(['status', 'PROJ-7'], made.path).json;
+  assert.strictEqual(st.phase, 'A');
+  assert.strictEqual(st.onStoryBranch, true);
+  assert.strictEqual(st.needsWorktree, false);
+
+  // The hooks and the approval work inside the worktree, and approval works from the main checkout.
+  write(made.path, '.story/PROJ-7/intent.md', '# PROJ-7\n');
+  write(made.path, SPEC_REL, SPEC('ready-for-dev'));
+  const edit = () => node(hook('protect'), [], { cwd: made.path, home: f.home, input: { cwd: made.path, tool_name: 'Edit', tool_input: { file_path: path.join(made.path, 'services/api/app.py') } } });
+  assert.strictEqual(decision(edit()), 'deny');
+  const ok = node(CLI, ['approve', 'PROJ-7'], { cwd: f.root, home: f.home, env: { BDW_ALLOW_NON_TTY: '1' } });
+  assert.strictEqual(ok.code, 0, ok.out + ok.err);
+  assert.strictEqual(edit().out, '');
+  assert.strictEqual(cli(['status', 'PROJ-7'], made.path).json.phase, 'B');
+
+  // Worktrees switched off: back to a plain branch in the checkout.
+  const cfgPath = cli(['config']).out.trim();
+  const c2 = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  c2.worktree.enabled = false;
+  fs.writeFileSync(cfgPath, JSON.stringify(c2));
+  assert.strictEqual(cli(['status', 'PROJ-70']).json.needsWorktree, false);
+});
+
+// A stand-in for the GitHub CLI that answers from a JSON file.
+function fakeGh(dir, data) {
+  write(dir, 'gh-data.json', JSON.stringify(data));
+  write(dir, 'bin/gh', `#!/usr/bin/env node
+const d = JSON.parse(require('fs').readFileSync(${JSON.stringify(path.join(dir, 'gh-data.json'))}, 'utf8'));
+const a = process.argv.slice(2);
+if (a[0] === 'pr' && a[1] === 'view') { console.log(JSON.stringify(d.pr)); process.exit(0); }
+if (a[0] === 'api') {
+  const ep = a.find((x) => x.startsWith('repos/'));
+  const rows = /\\/check-runs$/.test(ep) ? d.runs : /\\/pulls\\/\\d+\\/comments$/.test(ep) ? d.inline : [];
+  for (const r of rows) console.log(JSON.stringify(r));
+  process.exit(0);
+}
+process.exit(1);
+`);
+  fs.chmodSync(path.join(dir, 'bin/gh'), 0o755);
+  return { PATH: `${path.join(dir, 'bin')}${path.delimiter}${process.env.PATH}` };
+}
+
+test('pr: reads checks, Copilot, Sonar and people from GitHub', () => {
+  const f = fixture();
+  initProject(f);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  write(f.root, SPEC_REL, SPEC('done', undefined, ''));
+  write(f.root, '.story/PROJ-7/pr-url.txt', 'https://github.com/acme/shop/pull/42\n');
+  const head = sh(f.root, 'git rev-parse HEAD').trim();
+  const data = {
+    pr: {
+      number: 42, url: 'https://github.com/acme/shop/pull/42', state: 'OPEN', isDraft: true, headRefOid: head, headRefName: 'story/PROJ-7-export',
+      author: { login: 'dev' }, reviewDecision: '',
+      reviewRequests: [{ __typename: 'Bot', login: 'Copilot' }],
+      statusCheckRollup: [
+        { __typename: 'CheckRun', name: 'Build and test', status: 'IN_PROGRESS', conclusion: '', detailsUrl: 'https://github.com/acme/shop/actions/runs/1/job/2', workflowName: 'CI' },
+        { __typename: 'CheckRun', name: 'SonarCloud Code Analysis', status: 'COMPLETED', conclusion: 'FAILURE', detailsUrl: 'https://sonarcloud.io/dashboard?id=acme_shop&pullRequest=42', workflowName: '' },
+        { __typename: 'StatusContext', context: 'license/cla', state: 'SUCCESS', targetUrl: 'https://cla.example' },
+      ],
+      reviews: [], comments: [{ author: { login: 'sonarqubecloud' }, body: '## Quality Gate Failed\n![x](https://img)\n2 New issues', url: 'https://github.com/acme/shop/pull/42#issuecomment-1' }],
+    },
+    runs: [{ name: 'SonarCloud Code Analysis', app: 'sonarqubecloud', title: 'Quality Gate failed', summary: 'Coverage on new code 41% (required 80%)' }],
+    inline: [],
+  };
+  const env = fakeGh(f.home, data);
+  const pr = () => node(CLI, ['pr', 'PROJ-7'], { cwd: f.root, home: f.home, env }).json;
+  const status = () => node(CLI, ['status', 'PROJ-7'], { cwd: f.root, home: f.home }).json;
+  assert.strictEqual(status().phase, 'D');
+  assert.strictEqual(status().prUrl, 'https://github.com/acme/shop/pull/42');
+
+  // CI still running, Copilot asked but not done.
+  let r = pr();
+  assert.strictEqual(r.pr.isDraft, true);
+  assert.strictEqual(r.settled, false);
+  assert.deepStrictEqual(r.checks.pending, ['Build and test']);
+  assert.ok(r.waitingOn.some((w) => /Build and test/.test(w)) && r.waitingOn.some((w) => /Copilot has been asked/.test(w)), r.waitingOn.join('|'));
+  let sonar = r.reviewers.find((x) => x.name === 'Sonar');
+  assert.strictEqual(sonar.state, 'done');
+  assert.strictEqual(sonar.result, 'fail');
+  assert.ok(sonar.findings.some((x) => x.title === 'Quality Gate failed' && /Coverage on new code 41%/.test(x.text)));
+  assert.ok(sonar.findings.some((x) => x.kind === 'comment' && /2 New issues/.test(x.text) && !/img/.test(x.text)));
+
+  // Everything finished: Copilot left inline comments, a person left one, CI is green.
+  data.pr.reviewRequests = [];
+  data.pr.statusCheckRollup[0] = { ...data.pr.statusCheckRollup[0], status: 'COMPLETED', conclusion: 'SUCCESS' };
+  data.pr.reviews = [
+    { author: { login: 'copilot-pull-request-reviewer' }, state: 'COMMENTED', body: 'Copilot reviewed 3 of 3 files and left 1 comment.', commit: { oid: head } },
+    { author: { login: 'alex' }, state: 'CHANGES_REQUESTED', body: 'Please rename the flag.', commit: { oid: head } },
+  ];
+  data.inline = [
+    { login: 'Copilot', path: 'services/api/app.py', line: 1, outdated: false, reply: false, body: 'This can raise on empty input.', url: 'https://github.com/acme/shop/pull/42#discussion_r1' },
+    { login: 'dev', path: 'services/api/app.py', line: 1, outdated: false, reply: true, body: 'Fixed.', url: 'u' },
+    { login: 'alex', path: 'apps/web/src/App.tsx', line: 3, outdated: true, reply: false, body: 'Typo.', url: 'u2' },
+  ];
+  fakeGh(f.home, data);
+  r = pr();
+  assert.strictEqual(r.settled, true, r.waitingOn.join('|'));
+  assert.deepStrictEqual(r.checks.failed.map((k) => k.name), ['SonarCloud Code Analysis']);
+  assert.strictEqual(r.checks.passed, 2);
+  const copilot = r.reviewers.find((x) => x.name === 'Copilot');
+  assert.strictEqual(copilot.state, 'done');
+  assert.ok(copilot.findings.some((x) => x.kind === 'inline' && x.file === 'services/api/app.py' && x.line === 1));
+  assert.deepStrictEqual(r.peopleComments.map((x) => `${x.by}:${x.kind}`), ['alex:review', 'alex:inline']);
+  assert.match(r.next, /1 failed check/);
+
+  // Copilot never asked: reported as absent, and only waited for when the config says "always".
+  data.pr.reviews = []; data.inline = [];
+  fakeGh(f.home, data);
+  r = pr();
+  assert.deepStrictEqual(r.notReported, ['Copilot']);
+  assert.strictEqual(r.settled, true);
+  const cfgPath = node(CLI, ['config'], { cwd: f.root, home: f.home }).out.trim();
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.pr.reviewers[0].expect = 'always';
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+  r = pr();
+  assert.strictEqual(r.settled, false);
+  assert.ok(r.waitingOn.some((w) => /Copilot has not reported/.test(w)));
+
+  // No gh, or gh fails: a clear error, not a crash.
+  write(f.home, 'bin/gh', '#!/bin/sh\necho "no pull requests found for branch" >&2\nexit 1\n');
+  const broken = pr();
+  assert.match(broken.error, /no pull requests found/);
+});
+
+test('protect: GitHub writes after the PR ask first', () => {
+  const f = fixture();
+  initProject(f);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  const bash = (command) => node(hook('protect'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, tool_name: 'Bash', tool_input: { command } } });
+  assert.strictEqual(decision(bash('gh pr ready 42')), 'ask');
+  assert.strictEqual(decision(bash('gh pr edit 42 --add-reviewer @copilot')), 'ask');
+  assert.strictEqual(decision(bash('gh pr comment 42 --body done')), 'ask');
+  assert.strictEqual(decision(bash('gh api -X POST repos/acme/shop/pulls/42/comments/1/replies -f body=ok')), 'ask');
+  assert.strictEqual(bash('gh pr checks 42 --watch').out, '');
+  assert.strictEqual(bash('gh pr view 42 --json state').out, '');
+  assert.strictEqual(bash('gh run view 1 --log-failed').out, '');
+  assert.strictEqual(bash('gh api repos/acme/shop/pulls/42/comments --paginate').out, '');
 });

@@ -87,7 +87,8 @@ function checkBash(ctx, command) {
   if (/\bgit\s+(commit|push)\b[^|;&]*\s--no-verify\b/.test(cmd)) deny('--no-verify is not allowed on a story branch.');
   if (/\bgit\s+push\b[^|;&]*(\s--force\b|\s--force-with-lease\b|\s-f\b|\s\+\S+)/.test(cmd)) deny('force-push is not allowed on a story branch.');
   if (/\bgit\s+push\b/.test(cmd)) ask(`push ${ctx.branch} to the remote?`);
-  if (/\bgh\s+pr\s+(create|merge|ready|close|edit)\b/.test(cmd)) ask('change a pull request on GitHub?');
+  if (/\bgh\s+pr\s+(create|merge|ready|close|edit|comment|review|reopen)\b/.test(cmd)) ask('change a pull request on GitHub?');
+  if (/\bgh\s+api\b/.test(cmd) && /(\s(-X|--method)[\s=]*(POST|PUT|PATCH|DELETE)\b|\s(-f|-F|--field|--raw-field|--input)\b)/i.test(cmd)) ask('write to GitHub through the API?');
   if (/\bacli\s+jira\s+workitem\s+(transition|comment-create|edit|create|delete|assign)\b/.test(cmd)) ask('write to Jira?');
 }
 

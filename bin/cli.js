@@ -8,6 +8,8 @@ const s = require('../lib/spec');
 const { detect, findPonytail } = require('../lib/detect');
 const inst = require('../lib/install');
 const review = require('../lib/review');
+const worktree = require('../lib/worktree');
+const prs = require('../lib/pr');
 
 const HELP = `bmad-dev-workflow: Jira story to pull request for BMAD v6 projects in Claude Code
 
@@ -21,7 +23,10 @@ Once per project (run inside the repo, or use /story-init in Claude Code):
   config                       Print the path of this project's config file
 
 Per story:
+  worktree KEY [--slug WORDS] [--setup]
+                               Create the story's git worktree and branch (used by /story-worktree)
   status [KEY]                 Show where a story is (used by /story)
+  pr [KEY]                     Read the story's pull request: CI checks, Copilot, Sonar, comments
   approve KEY [SPEC]           Record YOUR approval of the spec. Run it yourself, in a terminal.
 `;
 
@@ -31,6 +36,8 @@ function args() {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--claude-dir') out.claudeDir = argv[++i];
     else if (argv[i] === '--force') out.force = true;
+    else if (argv[i] === '--slug') out.slug = argv[++i];
+    else if (argv[i] === '--setup') out.setup = true;
     else out._.push(argv[i]);
   }
   return out;
@@ -109,6 +116,7 @@ function cmdInit(a) {
 
   const pony = findPonytail(root);
   const rc = review.reviewConfig({ config: current });
+  const wc = worktree.worktreeConfig({ config: current });
   console.log(`${wrote ? 'Wrote' : 'Kept existing'} project config: ${cfgPath}${wrote ? '' : '   (use --force to re-detect)'}
 BMAD override _bmad/custom/bmad-build.user.toml: ${toml}
 .story/ added to this clone's git exclude list (nothing is committed).
@@ -122,6 +130,7 @@ What the gate will run (edit the config file to change any of this):
   frozen tests   :${((current.frozenTests || {}).commands || []).map((k) => `\n    - ${k.run}   [in ${k.cwd}]`).join('') || ' (none)'}
   protected      : ${(current.protected || []).join(', ') || '(none)'}
   PR template    : ${current.prTemplate || '(none: the built-in format is used)'}
+  worktrees      : ${wc.enabled ? `one per story under ${wc.dir}/<KEY>; setup: ${wc.setup.map((x) => x.run).join(' ; ') || '(none: add your install command)'}` : 'off (stories use a branch in this checkout)'}
   /code-review   : medium for a change of up to ${rc.smallDiff.maxLines} lines in ${rc.smallDiff.maxFiles} files that touches nothing sensitive, otherwise high
   Ponytail review: ${pony.found ? `found (${pony.invoke})` : 'NOT installed. Install it yourself; the review step will tell you when it is missing.'}
 ${notes.length ? `\nCheck these:\n${notes.map((n) => `  - ${n}`).join('\n')}\n` : ''}`);
@@ -142,7 +151,8 @@ function storyStatus(ctx, key) {
   } else if (spec.status === 'draft') {
     phase = 'A'; next = 'Spec is a draft: resume bmad-build to finish it, then critique, visual guide and human approval.';
   } else if (spec.status === 'done') {
-    phase = 'C'; next = has('pr-url.txt') ? 'PR already opened for this story.' : 'Built: run the reviews, the brief report, the human review, then the PR.';
+    phase = has('pr-url.txt') ? 'D' : 'C';
+    next = phase === 'D' ? 'PR is open: read CI, Sonar and Copilot results (the pr command), handle the findings, then mark the PR ready.' : 'Built: run the reviews, the brief report, the human review, then the PR.';
   } else if (approval !== 'valid') {
     phase = 'A'; next = `Spec is "${spec.status}" but the human approval is ${approval}: the user must run "bdw approve ${key}" in their own terminal.`;
   } else {
@@ -168,6 +178,7 @@ function storyStatus(ctx, key) {
     bmad: ctx.config.bmad,
     ponytail: findPonytail(ctx.root),
     review: phase === 'C' ? review.reviewPlan(ctx, key, spec) : null,
+    prUrl: has('pr-url.txt') ? (fs.readFileSync(path.join(dir, 'pr-url.txt'), 'utf8').match(/https?:\/\/\S+/) || [null])[0] : null,
     phase,
     next,
   };
@@ -178,13 +189,53 @@ function cmdStatus(a) {
   if (!ctx) { console.log(JSON.stringify({ error: 'Project not initialised. Run /story-init first.' }, null, 2)); return; }
   const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
   if (!key) { console.log(JSON.stringify({ error: 'No Jira key given and the current branch has none. Usage: /story PROJ-123' }, null, 2)); return; }
-  console.log(JSON.stringify(storyStatus(ctx, key), null, 2));
+  // A story that has its own worktree is worked on there, not here.
+  const wt = worktree.findStoryWorktree(ctx, key);
+  if (wt && worktree.real(wt.path) !== worktree.real(ctx.root)) {
+    console.log(JSON.stringify({
+      key, enterWorktree: wt.path, branch: wt.branch,
+      next: `Story ${key} lives in the worktree at ${wt.path}. Switch this session into it (EnterWorktree tool with that path), then read the status again from there.`,
+    }, null, 2));
+    return;
+  }
+  const st = storyStatus(ctx, key);
+  const wcfg = worktree.worktreeConfig(ctx);
+  st.needsWorktree = wcfg.enabled && !wt && !st.onStoryBranch;
+  if (st.needsWorktree) st.next = `No worktree for ${key} yet. The user runs /story-worktree ${key} first, then /clear and /story ${key}.`;
+  console.log(JSON.stringify(st, null, 2));
+}
+
+function cmdWorktree(a) {
+  const ctx = needContext();
+  const key = c.keyFromText((a._[0] || '').toUpperCase());
+  if (!key) fail('Usage: bdw worktree PROJ-123 [--slug "short words"] [--setup]');
+  const r = worktree.create(ctx, key, a.slug || a._.slice(1).join(' '));
+  if (r.error) { console.log(JSON.stringify(r, null, 2)); process.exit(1); }
+  if (a.setup) {
+    r.setupResults = (r.setup || []).map((step) => {
+      process.stderr.write(`$ ${step.run}   [in ${step.cwd || '.'}]\n`);
+      const out = c.runShell(step.run, path.join(r.path, step.cwd || '.'), 30 * 60 * 1000);
+      return { run: step.run, ok: out.code === 0, tail: out.code === 0 ? undefined : c.tail(out.out, 30) };
+    });
+  }
+  r.next = `Worktree ready at ${r.path} on ${r.branch}. Work on ${key} from that folder.`;
+  console.log(JSON.stringify(r, null, 2));
+}
+
+function cmdPr(a) {
+  const ctx = needContext();
+  const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
+  if (!key) fail('Usage: bdw pr PROJ-123');
+  console.log(JSON.stringify(prs.snapshot(ctx, key), null, 2));
 }
 
 function cmdApprove(a) {
-  const ctx = needContext();
+  let ctx = needContext();
   const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
   if (!key) fail('Usage: bdw approve PROJ-123 [path/to/spec.md]');
+  // The spec lives in the story's worktree; let the user approve from any folder of the repo.
+  const wt = worktree.findStoryWorktree(ctx, key);
+  if (wt && worktree.real(wt.path) !== worktree.real(ctx.root)) ctx = c.loadContext(wt.path) || ctx;
   if (!process.stdin.isTTY && process.env.BDW_ALLOW_NON_TTY !== '1') {
     fail('Approval must come from a person: run this in your own terminal, not through Claude.');
   }
@@ -256,6 +307,8 @@ function main() {
     case 'uninstall': return cmdUninstall(a);
     case 'init': return cmdInit(a);
     case 'status': return cmdStatus(a);
+    case 'worktree': return cmdWorktree(a);
+    case 'pr': return cmdPr(a);
     case 'approve': return cmdApprove(a);
     case 'doctor': return cmdDoctor(a);
     case 'config': return console.log(needContext().cfgPath);

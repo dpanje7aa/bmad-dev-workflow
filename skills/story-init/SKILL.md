@@ -13,6 +13,7 @@ Set up this repository for `/story`. Nothing you do here is committed or shared 
    - Compare each "checks" command with what CI really runs (look in `.github/workflows/`, `package.json` scripts, `Makefile`, `pyproject.toml`). Point out any check CI runs that is missing, and any detected command that would not work here (wrong folder, a watch-mode test script, a tool that is not installed).
    - Check that the "protected" list covers this repo's end-to-end tests and database migrations, wherever they live.
    - Check that the "frozen tests" commands can run a single test file in this repo.
+   - Check the worktree setup: do the `worktree.setup` commands install everything the checks need in a fresh checkout, and do the tests need files git does not track (such as `.env`) that should be added to `worktree.copy`?
 4. Tell the user what you would change and why. Do not edit the config yourself: it is the user's file. Give them its path (from `init`'s first line) and the exact JSON to change.
 5. List what is still missing from the doctor output, with the fix for each. BMAD and the Ponytail review skill are the user's own installs: never install them.
 6. End with: "Start a story with `/story <JIRA-KEY>`."

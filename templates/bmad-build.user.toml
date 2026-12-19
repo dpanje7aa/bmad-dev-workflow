@@ -18,7 +18,9 @@ Launch the `story-builder` subagent with no prior conversation context, with thi
 
 > Read {spec_file} fully and implement it — the spec is the sole source of truth. Load every file listed in its frontmatter `context:` before you start.
 >
-> When done, report what you changed, how you verified it, and anything left incomplete or risky.
+> When every check passes, run the `simplify` skill once on your changes for this story, then verify again.
+>
+> When done, report what you changed, what the simplify pass changed, how you verified it, and anything left incomplete or risky.
 
 If the `story-builder` subagent is not available, say so, then launch a general subagent with the same prompt.
 """
