@@ -174,3 +174,7 @@ bdw uninstall          # or: node ~/.claude/bmad-dev-workflow/bin/cli.js uninsta
 ```
 
 Removes the skills, agents, scripts and hook entries. Your other hooks and settings are left alone. Per-project config stays in `~/.bmad-dev-workflow/` until you delete it.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
