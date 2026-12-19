@@ -214,7 +214,7 @@ function cmdWorktree(a) {
   if (a.setup) {
     r.setupResults = (r.setup || []).map((step) => {
       process.stderr.write(`$ ${step.run}   [in ${step.cwd || '.'}]\n`);
-      const out = c.runShell(step.run, path.join(r.path, step.cwd || '.'), 30 * 60 * 1000);
+      const out = c.runShell(step.run, path.join(r.path, step.cwd || '.'), 30 * 60 * 1000, {}, ctx.config.shell);
       return { run: step.run, ok: out.code === 0, tail: out.code === 0 ? undefined : c.tail(out.out, 30) };
     });
   }
@@ -269,7 +269,9 @@ function cmdApprove(a) {
 function cmdDoctor(a) {
   const rows = [];
   const add = (ok, label, hint) => rows.push(`  ${ok ? 'ok     ' : 'MISSING'} ${label}${ok || !hint ? '' : `  -> ${hint}`}`);
-  const which = (bin) => c.run('sh', ['-c', `command -v ${bin}`]).code === 0;
+  const exts = c.IS_WIN ? (process.env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';') : [''];
+  const which = (bin) => (process.env.PATH || '').split(path.delimiter).filter(Boolean)
+    .some((d) => exts.some((e) => { try { return fs.statSync(path.join(d, bin + e)).isFile(); } catch { return false; } }));
   const dir = path.resolve(a.claudeDir || inst.defaultClaudeDir());
   add(Number(process.versions.node.split('.')[0]) >= 18, `Node ${process.versions.node}`, 'Node 18 or newer');
   add(which('git'), 'git');

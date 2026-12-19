@@ -16,7 +16,7 @@ const c = require('../lib/common');
 const s = require('../lib/spec');
 
 function decide(decision, reason) {
-  process.stdout.write(JSON.stringify({
+  c.emit(JSON.stringify({
     hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason },
   }));
   process.exit(0);
@@ -25,7 +25,7 @@ const deny = (reason) => decide('deny', `bmad-dev-workflow: ${reason}`);
 const ask = (reason) => decide('ask', `bmad-dev-workflow: ${reason}`);
 
 function approveCommand(ctx) {
-  return `bdw approve ${ctx.key}   (or: node ~/.claude/bmad-dev-workflow/bin/cli.js approve ${ctx.key})`;
+  return `bdw approve ${ctx.key}   (or: node "${path.join(__dirname, '..', 'bin', 'cli.js')}" approve ${ctx.key})`;
 }
 
 function requireApproval(ctx, what) {
@@ -70,15 +70,18 @@ function checkFile(ctx, file) {
   requireApproval(ctx, `Editing ${rel}`);
 }
 
+// Shell commands, from the Bash tool or the PowerShell tool.
+const WRITES = /(>|\b(tee|rm|mv|cp|sed|touch|del|copy|move|ren|ni|sc|ac|Set-Content|Add-Content|Out-File|Clear-Content|Copy-Item|Move-Item|Remove-Item|Rename-Item|New-Item)\b)/i;
+
 function checkBash(ctx, command) {
   const cmd = String(command || '');
-  if (/\b(bdw|bmad-dev-workflow|cli\.js)\s+approve\b/.test(cmd)) {
+  if (/\b(bdw(\.cmd)?|bmad-dev-workflow|cli\.js)["']?\s+approve\b/i.test(cmd)) {
     deny('only the human approves a spec. Ask the user to run the approve command in their own terminal.');
   }
-  if (cmd.includes('.bmad-dev-workflow') && /(>|\btee\b|\brm\b|\bmv\b|\bcp\b|\bsed\b|\btouch\b)/.test(cmd)) {
+  if (cmd.includes('.bmad-dev-workflow') && WRITES.test(cmd)) {
     deny('approval records and project config are human-owned. Do not write to them.');
   }
-  if (/allow-protected\.txt/.test(cmd) && /(>|\btee\b|\bsed\b|\bmv\b|\bcp\b)/.test(cmd)) {
+  if (/allow-protected\.txt/.test(cmd) && WRITES.test(cmd)) {
     deny('the allow list is human-owned. Ask the user to edit it.');
   }
   if (/\bgit\s+tag\b[^|;&]*(\s-d\b|\s--delete\b|\s-f\b|\s--force\b)[^|;&]*frozen\//.test(cmd)) {
@@ -95,14 +98,15 @@ function checkBash(ctx, command) {
 function main() {
   let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
-  const ctx = c.loadContext(input.cwd);
+  const cwd = c.nativePath(input.cwd);
+  const ctx = c.loadContext(cwd);
   if (!ctx || !ctx.storyBranch) process.exit(0);
   const tool = input.tool_name || '';
   const ti = input.tool_input || {};
   if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool)) {
     const file = ti.file_path || ti.notebook_path;
-    if (file) checkFile(ctx, path.resolve(input.cwd || ctx.root, file));
-  } else if (tool === 'Bash') {
+    if (file) checkFile(ctx, path.resolve(cwd || ctx.root, c.nativePath(file)));
+  } else if (tool === 'Bash' || tool === 'PowerShell') {
     checkBash(ctx, ti.command);
   } else if (tool === 'Agent' || tool === 'Task') {
     if (ti.subagent_type === 'story-builder') requireApproval(ctx, 'Starting the builder');

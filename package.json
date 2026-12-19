@@ -18,7 +18,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test test/workflow.test.js"
   },
   "engines": {
     "node": ">=18"

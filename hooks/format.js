@@ -23,11 +23,12 @@ function resolveCwd(rule, fileAbs, root) {
 function main() {
   let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
-  const ctx = c.loadContext(input.cwd);
+  const cwdIn = c.nativePath(input.cwd);
+  const ctx = c.loadContext(cwdIn);
   if (!ctx || !ctx.storyBranch) process.exit(0);
-  const file = (input.tool_input || {}).file_path;
+  const file = c.nativePath((input.tool_input || {}).file_path);
   if (!file) process.exit(0);
-  const abs = path.resolve(input.cwd || ctx.root, file);
+  const abs = path.resolve(cwdIn || ctx.root, file);
   const rel = c.relToRoot(ctx.root, abs);
   if (!rel || !fs.existsSync(abs)) process.exit(0);
   const timeout = ((ctx.config.timeouts || {}).formatSeconds || 60) * 1000;
@@ -35,16 +36,16 @@ function main() {
   for (const rule of ctx.config.format || []) {
     if (!c.matchesAny(rel, rule.match)) continue;
     const cwd = resolveCwd(rule, path.join(ctx.root, rel), ctx.root);
-    const target = path.relative(cwd, path.join(ctx.root, rel)) || rel;
+    const target = (path.relative(cwd, path.join(ctx.root, rel)) || rel).split(path.sep).join('/');
     for (const template of rule.run || []) {
-      const cmd = template.replace(/\{file\}/g, c.shQuote(target));
-      const r = c.runShell(cmd, cwd, timeout);
+      const cmd = template.replace(/\{file\}/g, c.shQuote(target, ctx.config.shell));
+      const r = c.runShell(cmd, cwd, timeout, {}, ctx.config.shell);
       if (r.code === 0 || r.code === 126 || r.code === 127) continue; // ok, or tool not installed
       problems.push(`$ ${cmd}\n${c.tail(r.out, 30)}`);
     }
   }
   if (problems.length) {
-    process.stderr.write(`Lint problems in ${rel} (fix the code):\n${problems.join('\n\n')}\n`);
+    c.emit(`Lint problems in ${rel} (fix the code):\n${problems.join('\n\n')}\n`, 2);
     process.exit(2);
   }
   process.exit(0);

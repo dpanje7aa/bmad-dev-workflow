@@ -31,7 +31,7 @@ function signature(ctx, base, extra) {
 function main() {
   let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
-  const ctx = c.loadContext(input.cwd);
+  const ctx = c.loadContext(c.nativePath(input.cwd));
   if (!ctx || !ctx.storyBranch) process.exit(0);
   const event = input.hook_event_name || 'Stop';
   const isBuilder = event === 'SubagentStop' && input.agent_type === 'story-builder';
@@ -88,7 +88,7 @@ function main() {
     const timeout = ((ctx.config.timeouts || {}).checkSeconds || 900) * 1000;
     const env = { BDW_BASE: base, BDW_KEY: ctx.key };
     const exec = (name, cmd, cwdRel) => {
-      const r = c.runShell(cmd, path.join(ctx.root, cwdRel || '.'), timeout, env);
+      const r = c.runShell(cmd, path.join(ctx.root, cwdRel || '.'), timeout, env, ctx.config.shell);
       if (r.code !== 0) {
         const head = r.timedOut ? `${name} timed out` : r.code === 127 ? `${name}: command not found (fix the command in the project config)` : `${name} failed`;
         fixable.push(`${head}\n$ ${cmd}\n${c.tail(r.out, 60)}`);
@@ -104,7 +104,7 @@ function main() {
         const cwdAbs = path.join(ctx.root, cmd.cwd || '.');
         const files = frozenFiles.filter((f) => c.matchesAny(f, cmd.match) && fs.existsSync(path.join(ctx.root, f)));
         if (!files.length) continue;
-        const list = files.map((f) => c.shQuote(path.relative(cwdAbs, path.join(ctx.root, f)))).join(' ');
+        const list = files.map((f) => c.shQuote(path.relative(cwdAbs, path.join(ctx.root, f)).split(path.sep).join('/'), ctx.config.shell)).join(' ');
         exec('Frozen acceptance tests', cmd.run.replace(/\{files\}/g, list), cmd.cwd);
       }
     }
@@ -117,7 +117,7 @@ function main() {
   // Problems only the human can clear must not trap the agent in a loop: say
   // it once, then let the turn end with a visible warning.
   if (!fixable.length && input.stop_hook_active) {
-    process.stdout.write(JSON.stringify({ systemMessage: `bmad-dev-workflow gate still open for ${ctx.key}:\n- ${human.join('\n- ')}` }));
+    c.emit(JSON.stringify({ systemMessage: `bmad-dev-workflow gate still open for ${ctx.key}:\n- ${human.join('\n- ')}` }));
     process.exit(0);
   }
   const reason = [
@@ -125,7 +125,7 @@ function main() {
     ...fixable,
     ...(human.length ? ['Needs the user (tell them exactly this, then stop):', ...human] : []),
   ].join('\n\n');
-  process.stdout.write(JSON.stringify({ decision: 'block', reason }));
+  c.emit(JSON.stringify({ decision: 'block', reason }));
   process.exit(0);
 }
 

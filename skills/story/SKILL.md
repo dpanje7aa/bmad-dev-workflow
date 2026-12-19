@@ -7,6 +7,8 @@ disable-model-invocation: true
 allowed-tools:
   - Bash(node *bmad-dev-workflow/bin/cli.js" status *)
   - Bash(node *bmad-dev-workflow/bin/cli.js" pr *)
+  - PowerShell(node *bmad-dev-workflow/bin/cli.js" status *)
+  - PowerShell(node *bmad-dev-workflow/bin/cli.js" pr *)
 ---
 # /story $key
 
@@ -18,7 +20,7 @@ You are running one phase of the bmad-dev-workflow for Jira story **$key** (argu
 !`node "${CLAUDE_SKILL_DIR}/../../bmad-dev-workflow/bin/cli.js" status "$key"`
 ```
 
-The workflow's command-line tool is `node "${CLAUDE_SKILL_DIR}/../../bmad-dev-workflow/bin/cli.js"`, called **the tool** below. Run it exactly in that form.
+The workflow's command-line tool is `node "${CLAUDE_SKILL_DIR}/../../bmad-dev-workflow/bin/cli.js"`, called **the tool** below. Run it exactly in that form; it works the same in Bash and in PowerShell.
 
 - If the block above is empty or is not JSON, run the tool with `status "$key"` yourself and use its output. If it has an `error`, tell the user what it says and stop.
 - If it has `enterWorktree`, this story has its own git worktree and this session is somewhere else. Switch this session into that path with the EnterWorktree tool (load it with ToolSearch if it is a deferred tool), run the tool with `status "$key"` again from there, and carry on with that state. If you have no EnterWorktree tool, tell the user to start Claude Code in that folder and stop.
@@ -46,10 +48,10 @@ The workflow's command-line tool is `node "${CLAUDE_SKILL_DIR}/../../bmad-dev-wo
 5. **When BMAD reaches Checkpoint 1, pause before the user chooses.** Start these two subagents together:
    - `spec-critic` with the intent path and the spec path;
    - `story-explainer` with the intent path, the spec path and the output path `.story/$key/guide.html`.
-6. Show the critic's findings. Tell the user the visual guide is at `.story/$key/guide.html` and offer to open it (`open` on macOS, `xdg-open` on Linux). If the user wants spec changes, make them through BMAD's "Review spec" option, then rerun the explainer if the intent changed.
+6. Show the critic's findings. Tell the user the visual guide is at `.story/$key/guide.html` and offer to open it (`open` on macOS, `xdg-open` on Linux, `start` on Windows). If the user wants spec changes, make them through BMAD's "Review spec" option, then rerun the explainer if the intent changed.
 7. **Hand over for approval.** Tell the user, in these words:
    - read the guide and the spec;
-   - in your own terminal (not through me), from any folder of this repository, run `bdw approve $key` — or `node ~/.claude/bmad-dev-workflow/bin/cli.js approve $key` — and confirm;
+   - in your own terminal (not through me), from any folder of this repository, run `bdw approve $key` and confirm. If `bdw` is not on their PATH, give them the full command: the tool, with its real path written out, followed by `approve $key`;
    - then choose **Approve and stop** at BMAD's checkpoint;
    - then `/clear` and `/story $key` to build.
 

@@ -15,15 +15,15 @@ const c = require('../lib/common');
 const spec = require('../lib/spec');
 const inst = require('../lib/install');
 
-function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
+function tmp(prefix) { return fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
 function write(root, rel, text) { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); }
 function sh(cwd, cmd, env = {}) {
-  const r = spawnSync('sh', ['-c', cmd], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+  const r = spawnSync(cmd, { cwd, shell: true, encoding: 'utf8', env: { ...process.env, ...env } }); // sh, or cmd.exe on Windows
   if (r.status !== 0) throw new Error(`${cmd}\n${r.stdout}${r.stderr}`);
   return r.stdout;
 }
 function node(script, args, { cwd, home, input, env = {} }) {
-  const r = spawnSync('node', [script, ...args], {
+  const r = spawnSync(process.execPath, [script, ...args], {
     cwd, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input),
     env: { ...process.env, BDW_HOME: home, ...env },
   });
@@ -70,7 +70,7 @@ function fixture() {
   write(root, '_bmad/_config/manifest.yaml', 'installation:\n  version: 6.12.4\n');
   write(root, '_bmad/custom/.gitignore', '*.user.toml\n');
   write(root, '.claude/skills/bmad-build/SKILL.md', '---\nname: bmad-build\n---\n');
-  sh(root, 'git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init');
+  sh(root, 'git init -q -b main && git config core.autocrlf false && git add -A && git -c user.email=t@t -c user.name=t commit -qm init');
   return { root, home };
 }
 
@@ -81,7 +81,7 @@ function initProject(f, checks) {
   const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   if (checks) {
     cfg.checks = checks; cfg.format = [];
-    cfg.frozenTests = { enforce: true, commands: [{ match: ['**/test_*.py'], cwd: '.', run: 'sh ./run-frozen.sh {files}' }] };
+    cfg.frozenTests = { enforce: true, commands: [{ match: ['**/test_*.py'], cwd: '.', run: 'node ./run-frozen.js {files}' }] };
     fs.writeFileSync(cfgPath, JSON.stringify(cfg));
   }
   return { cfgPath, cfg };
@@ -121,7 +121,7 @@ test('install merges hooks without touching the user\'s own, and uninstall remov
   assert.strictEqual(st.hooks.PreToolUse.length, 2);
   assert.strictEqual(st.hooks.SubagentStop[0].matcher, 'story-builder');
   for (const f of ['skills/story/SKILL.md', 'skills/story-init/SKILL.md', 'skills/story-worktree/SKILL.md', 'agents/story-builder.md', 'agents/story-explainer.md',
-    'agents/story-reporter.md', 'agents/ponytail-reviewer.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/lib/review.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/templates/pr-body.md']) {
+    'agents/story-reporter.md', 'agents/ponytail-reviewer.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/lib/review.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/bin/bdw.cmd', 'bmad-dev-workflow/templates/pr-body.md']) {
     assert.ok(fs.existsSync(path.join(dir, f)), f);
   }
   assert.ok(fs.existsSync(path.join(dir, 'settings.json.bdw-backup')));
@@ -203,6 +203,15 @@ test('protect: approval, protected files, frozen tests, shell commands, Jira', (
   // The agent cannot approve for the human.
   assert.strictEqual(decision(bash('node ~/.claude/bmad-dev-workflow/bin/cli.js approve PROJ-7')), 'deny');
   assert.strictEqual(decision(bash('bdw approve PROJ-7')), 'deny');
+  assert.strictEqual(decision(bash('node "/home/me/.claude/bmad-dev-workflow/bin/cli.js" approve PROJ-7')), 'deny');
+  // The same rules apply to the PowerShell tool on Windows.
+  const pwsh = (command) => run({ tool_name: 'PowerShell', tool_input: { command } });
+  assert.strictEqual(decision(pwsh('node "C:\\Users\\me\\.claude\\bmad-dev-workflow\\bin\\cli.js" approve PROJ-7')), 'deny');
+  assert.strictEqual(decision(pwsh('bdw.cmd approve PROJ-7')), 'deny');
+  assert.strictEqual(decision(pwsh('Set-Content .story/PROJ-7/allow-protected.txt "apps/web/e2e/login.spec.ts"')), 'deny');
+  assert.strictEqual(decision(pwsh('git push -u origin HEAD')), 'ask');
+  assert.strictEqual(decision(pwsh('git push --force')), 'deny');
+  assert.strictEqual(pwsh('git status; Get-ChildItem').out, '');
   assert.strictEqual(decision(run({ tool_name: 'Write', tool_input: { file_path: path.join(f.home, 'projects/x/approvals/PROJ-7.json') } })), 'deny');
   assert.strictEqual(decision(edit('.story/PROJ-7/allow-protected.txt')), 'deny');
   const noTty = node(CLI, ['approve', 'PROJ-7'], { cwd: f.root, home: f.home });
@@ -251,9 +260,9 @@ test('protect: approval, protected files, frozen tests, shell commands, Jira', (
 
 test('gate: blocks a red builder, passes a green one, catches tampering', () => {
   const f = fixture();
-  initProject(f, [{ name: 'py tests', when: ['services/api/**/*.py'], cwd: '.', run: 'sh ./run-checks.sh' }]);
-  write(f.root, 'run-checks.sh', 'grep -q "x = 2" services/api/app.py || { echo "FAILED test_value: expected 2"; exit 1; }\n');
-  write(f.root, 'run-frozen.sh', 'echo "ran $@" >> frozen.log\ngrep -q "export" services/api/app.py || { echo "FAILED test_export"; exit 1; }\n');
+  initProject(f, [{ name: 'py tests', when: ['services/api/**/*.py'], cwd: '.', run: 'node ./run-checks.js' }]);
+  write(f.root, 'run-checks.js', "if (!require('fs').readFileSync('services/api/app.py', 'utf8').includes('x = 2')) { console.log('FAILED test_value: expected 2'); process.exit(1); }\n");
+  write(f.root, 'run-frozen.js', "const fs = require('fs');\nfs.appendFileSync('frozen.log', 'ran ' + process.argv.slice(2).join(' ') + '\\n');\nif (!fs.readFileSync('services/api/app.py', 'utf8').includes('export')) { console.log('FAILED test_export'); process.exit(1); }\n");
   sh(f.root, 'git add -A && git -c user.email=t@t -c user.name=t commit -qm scripts && git checkout -q -b story/PROJ-7-export');
   write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
   write(f.root, SPEC_REL, SPEC('ready-for-dev'));
@@ -340,8 +349,10 @@ test('status reports the phase', () => {
 test('format hook reports lint errors and skips missing tools', () => {
   const f = fixture();
   const { cfgPath, cfg } = initProject(f);
+  write(f.home, 'lint.js', "const f = process.argv[2];\nif (require('fs').readFileSync(f, 'utf8').includes('bad')) { console.log('E999 bad code in ' + f); process.exit(1); }\n");
+  const lint = path.join(f.home, 'lint.js').replace(/\\/g, '/');
   cfg.format = [
-    { match: ['**/*.py'], cwd: { nearest: 'pyproject.toml' }, run: ['definitely-not-installed-tool {file}', 'sh -c \'grep -q bad "$0" && { echo "E999 bad code in $0"; exit 1; } || exit 0\' {file}'] },
+    { match: ['**/*.py'], cwd: { nearest: 'pyproject.toml' }, run: ['definitely-not-installed-tool {file}', `node "${lint}" {file}`] },
   ];
   fs.writeFileSync(cfgPath, JSON.stringify(cfg));
   sh(f.root, 'git checkout -q -b story/PROJ-7-export');
@@ -356,7 +367,7 @@ test('format hook reports lint errors and skips missing tools', () => {
 
 test('review plan: reuses BMAD\'s build review and sizes /code-review to the change', () => {
   const f = fixture();
-  const { cfg } = initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'true' }]);
+  const { cfg } = initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'node -e ""' }]);
   assert.strictEqual(cfg.review.smallDiff.maxLines, 150);
   sh(f.root, 'git checkout -q -b story/PROJ-7-export');
   write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
@@ -424,7 +435,7 @@ test('review plan: reuses BMAD\'s build review and sizes /code-review to the cha
 
 test('the built record is not written once the review has started', () => {
   const f = fixture();
-  initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'true' }]);
+  initProject(f, [{ name: 'noop', when: ['**/*.py'], cwd: '.', run: 'node -e ""' }]);
   sh(f.root, 'git checkout -q -b story/PROJ-7-export');
   write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
   write(f.root, SPEC_REL, SPEC('ready-for-dev'));
@@ -495,11 +506,10 @@ test('worktree: one per story, with the local files a fresh checkout lacks', () 
   assert.strictEqual(cli(['status', 'PROJ-70']).json.needsWorktree, false);
 });
 
-// A stand-in for the GitHub CLI that answers from a JSON file.
+// A stand-in for the GitHub CLI that answers from a JSON file. BDW_GH points the tool at it.
 function fakeGh(dir, data) {
   write(dir, 'gh-data.json', JSON.stringify(data));
-  write(dir, 'bin/gh', `#!/usr/bin/env node
-const d = JSON.parse(require('fs').readFileSync(${JSON.stringify(path.join(dir, 'gh-data.json'))}, 'utf8'));
+  write(dir, 'gh-fake.js', `const d = JSON.parse(require('fs').readFileSync(${JSON.stringify(path.join(dir, 'gh-data.json'))}, 'utf8'));
 const a = process.argv.slice(2);
 if (a[0] === 'pr' && a[1] === 'view') { console.log(JSON.stringify(d.pr)); process.exit(0); }
 if (a[0] === 'api') {
@@ -510,8 +520,7 @@ if (a[0] === 'api') {
 }
 process.exit(1);
 `);
-  fs.chmodSync(path.join(dir, 'bin/gh'), 0o755);
-  return { PATH: `${path.join(dir, 'bin')}${path.delimiter}${process.env.PATH}` };
+  return { BDW_GH: path.join(dir, 'gh-fake.js') };
 }
 
 test('pr: reads checks, Copilot, Sonar and people from GitHub', () => {
@@ -592,8 +601,8 @@ test('pr: reads checks, Copilot, Sonar and people from GitHub', () => {
   assert.ok(r.waitingOn.some((w) => /Copilot has not reported/.test(w)));
 
   // No gh, or gh fails: a clear error, not a crash.
-  write(f.home, 'bin/gh', '#!/bin/sh\necho "no pull requests found for branch" >&2\nexit 1\n');
-  const broken = pr();
+  write(f.home, 'gh-fail.js', "console.error('no pull requests found for branch'); process.exit(1);\n");
+  const broken = node(CLI, ['pr', 'PROJ-7'], { cwd: f.root, home: f.home, env: { BDW_GH: path.join(f.home, 'gh-fail.js') } }).json;
   assert.match(broken.error, /no pull requests found/);
 });
 
@@ -610,4 +619,22 @@ test('protect: GitHub writes after the PR ask first', () => {
   assert.strictEqual(bash('gh pr view 42 --json state').out, '');
   assert.strictEqual(bash('gh run view 1 --log-failed').out, '');
   assert.strictEqual(bash('gh api repos/acme/shop/pulls/42/comments --paginate').out, '');
+});
+
+test('commands and paths work the same for sh, cmd.exe and PowerShell', () => {
+  assert.strictEqual(c.shQuote("a b's.py", 'sh'), "'a b'\\''s.py'");
+  assert.strictEqual(c.shQuote('tests/a b.py', 'cmd.exe'), '"tests/a b.py"');
+  assert.strictEqual(c.shQuote("a'b.py", 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'), "'a''b.py'");
+  assert.strictEqual(c.shellKind('C:\\Program Files\\Git\\bin\\bash.exe'), 'posix');
+  assert.strictEqual(c.shellKind(), process.platform === 'win32' ? 'cmd' : 'posix');
+  // Hook commands use forward slashes, so one form works in Git Bash, PowerShell and sh,
+  // and uninstall can recognise its own entries on every platform.
+  const entry = inst.hookEntries('C:\\Users\\Jo Smith\\.claude\\bmad-dev-workflow').PreToolUse[0];
+  assert.strictEqual(entry.hooks[0].command, 'node "C:/Users/Jo Smith/.claude/bmad-dev-workflow/hooks/protect.js"');
+  assert.ok(entry.hooks[0].command.includes(inst.MARK));
+  assert.match(entry.matcher, /\bBash\|PowerShell\b/);
+  // The system shell really runs: a missing tool is 127 everywhere, a failing one keeps its code.
+  assert.strictEqual(c.runShell('definitely-not-installed-tool x', process.cwd(), 20000).code, 127);
+  assert.strictEqual(c.runShell('node -e "process.exit(3)"', process.cwd(), 20000).code, 3);
+  assert.match(c.runShell('node -e "console.log(40+2)" && node -e "console.log(7)"', process.cwd(), 20000).out, /42\r?\n7/);
 });

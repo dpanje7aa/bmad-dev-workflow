@@ -6,6 +6,7 @@ arguments: [key]
 disable-model-invocation: true
 allowed-tools:
   - Bash(node *bmad-dev-workflow/bin/cli.js" worktree *)
+  - PowerShell(node *bmad-dev-workflow/bin/cli.js" worktree *)
 ---
 # /story-worktree $key
 
