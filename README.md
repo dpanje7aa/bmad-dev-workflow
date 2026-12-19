@@ -27,7 +27,7 @@ You type `/story-worktree PROJ-123` once, then `/story PROJ-123` once per sessio
 
 ## Requirements
 
-- macOS or Linux, Node 18+, git, the [GitHub CLI](https://cli.github.com) (`gh`)
+- macOS, Linux or Windows (native, or inside WSL), Node 18+, git, the [GitHub CLI](https://cli.github.com) (`gh`). On native Windows, install Git for Windows as well: Claude Code uses its Git Bash. See [Windows](#windows).
 - Claude Code with Opus 5.5, Sonnet 5.5 and Haiku 5.5
 - BMAD v6.11+ installed in the project (`npx bmad-method@6 install`), and `uv`, which BMAD's skills need
 - The Atlassian connector in Claude Code (check with `/mcp`), or the `acli` command-line tool
@@ -52,11 +52,13 @@ node bmad-dev-workflow/bin/cli.js install
 
 This copies three skills (`/story-init`, `/story-worktree`, `/story`), seven agents and the hook scripts into `~/.claude`, and registers the hooks in `~/.claude/settings.json` (a backup is kept as `settings.json.bdw-backup`). Use `--claude-dir DIR` to install somewhere else, for example one project's `.claude` folder.
 
-To type `bdw` instead of the long path:
+To type `bdw` instead of the long path, on macOS or Linux:
 
 ```bash
 ln -s ~/.claude/bmad-dev-workflow/bin/bdw /usr/local/bin/bdw
 ```
+
+On Windows, add the folder `%USERPROFILE%\.claude\bmad-dev-workflow\bin` to your PATH. It holds `bdw.cmd`, which works in PowerShell and Command Prompt.
 
 The hooks do nothing in a project you have not set up, and nothing outside `story/…` branches.
 
@@ -147,6 +149,26 @@ Session C does not run every reviewer at full strength on every story. `bdw stat
 - **`/security-review`.** Always runs.
 - **Ponytail review.** Always runs, on Sonnet, through the `ponytail-reviewer` agent.
 
+## Windows
+
+The workflow runs natively on Windows, without WSL. The automated tests run on Windows Server 2025 on every push, including the installed hooks run through Git Bash, PowerShell 7 and Windows PowerShell.
+
+What is different on Windows:
+
+- **Your checks run in `cmd.exe`,** the same shell npm scripts use on Windows. That covers the gate's lint, type and test commands, the formatters, and the worktree setup commands. To use another shell, set `"shell"` in the project config, for example `"shell": "C:/Program Files/Git/bin/bash.exe"` or `"shell": "pwsh"`.
+- **The guard hook watches PowerShell too.** Claude Code on Windows runs most commands through its PowerShell tool, so `git push`, force-push, `gh pr` and the approve command are checked there as well as in Bash.
+- **The `bdw` shortcut is `bdw.cmd`.** Without it on your PATH, use the full form: `node "$HOME\.claude\bmad-dev-workflow\bin\cli.js" approve PROJ-123` in PowerShell.
+- **A check that times out** may leave its child processes running. Close them in Task Manager if a test runner hangs.
+
+Moving from WSL to native Windows:
+
+- **Install again from Windows** (`npx github:dpanje7aa/bmad-dev-workflow install` in PowerShell). The WSL install lives in the WSL home folder, which native Claude Code does not read.
+- **Run `/story-init` again** in each repo. The project config is stored per machine and per folder path, and the native commands may differ from the WSL ones.
+- **Finish in-flight stories where you started them,** or approve their specs again: approvals are stored with the config.
+- **Use a native checkout** (for example `C:\src\repo`), not the WSL files through `\\wsl$`. Git and file watching are slow across that boundary.
+
+Not tested on Windows: Claude Code itself running a story, BMAD's skills (they need `uv` for Windows), and your project's own tools running natively. `bdw doctor` and `/story-init` will show what is missing.
+
 ## The project config
 
 `bdw config` prints its path. The parts you are most likely to edit:
@@ -172,6 +194,8 @@ Session C does not run every reviewer at full strength on every story. `bdw stat
   "worktree": { "enabled": true, "dir": ".claude/worktrees", "copy": ["_bmad", ".claude"], "setup": [{ "cwd": ".", "run": "pnpm install --frozen-lockfile" }] },
   // automated reviewers session D looks for on the PR; expect is "auto", "always" or "never"
   "pr": { "reviewers": [{ "name": "Copilot", "match": "copilot", "expect": "auto" }, { "name": "Sonar", "match": "sonar", "expect": "auto" }] },
+  // optional: the shell that runs the commands above (default: sh, or cmd.exe on Windows)
+  // "shell": "pwsh",
   "timeouts": { "checkSeconds": 900, "formatSeconds": 60 }
 }
 ```
@@ -180,7 +204,7 @@ Affected-only checks have blind spots (SQL files, fixtures, the boundary between
 
 ## What has been tested, and what has not
 
-Tested (`npm test`, plus runs in Claude Code 2.1.353):
+Tested (`npm test`, run on Linux, macOS and Windows on every push, plus runs in Claude Code 2.1.353 on macOS):
 
 - the installer, including merging into an existing `settings.json` and a clean uninstall
 - tooling detection on a sample monorepo (Turborepo, pnpm, a Python API, Playwright, BMAD 6.12.4)
@@ -199,6 +223,7 @@ Not yet tested: a full story against a real BMAD install, a real Jira and a real
 - whether `/story` can start `/code-review` and `/security-review` itself, or asks you to type them
 - that BMAD fills the spec's Review Triage Log, so session C can reuse it
 - how long the reviewers take, and what `/cost` shows for each session
+- on Windows: that Claude Code, BMAD and your project's tools all work natively, since only this workflow's own code has been tested there
 - that a new worktree can run your checks after `worktree.setup`, and whether it needs `.env` files
 - what the builder's `/simplify` pass changes, and that the checks still pass after it
 - whether Copilot reviews your draft PRs, and what your Sonar reports on the PR

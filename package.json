@@ -1,6 +1,6 @@
 {
   "name": "bmad-dev-workflow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Jira story to pull request for BMAD v6 projects in Claude Code: a worktree per story, one /story command, pinned agents, hooks that enforce approval, protected tests and green checks, and a draft PR followed through CI, Sonar and Copilot.",
   "license": "MIT",
   "bin": {
