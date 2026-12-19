@@ -638,3 +638,32 @@ test('commands and paths work the same for sh, cmd.exe and PowerShell', () => {
   assert.strictEqual(c.runShell('node -e "process.exit(3)"', process.cwd(), 20000).code, 3);
   assert.match(c.runShell('node -e "console.log(40+2)" && node -e "console.log(7)"', process.cwd(), 20000).out, /42\r?\n7/);
 });
+
+test('the installed hook command runs in every shell Claude Code may use', () => {
+  const f = fixture();
+  initProject(f);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  const claudeDir = path.join(tmp('bdw-claude-'), 'Jo Smith', '.claude'); // a space, as in many Windows user folders
+  inst.install(claudeDir);
+  const settings = JSON.parse(fs.readFileSync(path.join(claudeDir, 'settings.json'), 'utf8'));
+  const command = settings.hooks.PreToolUse[0].hooks[0].command;
+  const input = JSON.stringify({ cwd: f.root, tool_name: 'Edit', tool_input: { file_path: path.join(f.root, 'apps', 'web', 'e2e', 'login.spec.ts') } });
+  const shells = process.platform === 'win32'
+    ? [
+      ['C:\\Program Files\\Git\\bin\\bash.exe', ['-c', command]],
+      ['pwsh', ['-NoProfile', '-NonInteractive', '-Command', command]],
+      ['powershell', ['-NoProfile', '-NonInteractive', '-Command', command]],
+    ]
+    : [['sh', ['-c', command]], ['bash', ['-c', command]]];
+  const ran = [];
+  for (const [exe, args] of shells) {
+    const r = spawnSync(exe, args, { input, encoding: 'utf8', env: { ...process.env, BDW_HOME: f.home } });
+    if (r.error && r.error.code === 'ENOENT') continue; // this shell is not installed here
+    let out = null;
+    try { out = JSON.parse(r.stdout); } catch { /* not JSON */ }
+    assert.strictEqual(out && out.hookSpecificOutput.permissionDecision, 'deny', `${exe} ran "${command}" and gave: ${r.stdout}${r.stderr}`);
+    ran.push(path.basename(exe));
+  }
+  console.log(`hook ran in: ${ran.join(', ')}`);
+  assert.ok(ran.length >= (process.platform === 'win32' ? 2 : 1), `shells that ran: ${ran.join(', ')}`);
+});
