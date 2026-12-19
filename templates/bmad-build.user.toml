@@ -1,0 +1,26 @@
+# Personal bmad-build overrides, written by bmad-dev-workflow (`bdw init`).
+# BMAD keeps *.user.toml out of git. Strings replace BMAD's default; lists append.
+
+[workflow]
+
+persistent_facts = [
+  "This story runs under bmad-dev-workflow. Hooks enforce the rules below; never work around a hook.",
+  "The story's intent is the Jira story saved word for word at .story/<JIRA-KEY>/intent.md. Carry its acceptance criteria into the spec unchanged: never reword, drop or add a criterion. If one is unclear or wrong, raise it as an Open Question.",
+  "A hook blocks every source edit on this branch until the human has approved the spec. So always write the full spec (route: 'dispatch') and stop at Checkpoint 1; do not take the oneshot route.",
+  "At Checkpoint 1, recommend 'Approve and stop'. The build runs in a fresh session.",
+  "Every acceptance criterion and every I/O matrix row must map to a named test.",
+  "Frozen acceptance tests (git tag frozen/<branch>), existing end-to-end tests, existing migrations and CI config are hook-protected. If the spec cannot be met without changing one, say so and stop for the human.",
+  "End every commit message with a trailer line `Refs: <JIRA-KEY>`, taking the key from the branch name.",
+]
+
+implementation_handoff = """
+Launch the `story-builder` subagent with no prior conversation context, with this prompt:
+
+> Read {spec_file} fully and implement it — the spec is the sole source of truth. Load every file listed in its frontmatter `context:` before you start.
+>
+> When done, report what you changed, how you verified it, and anything left incomplete or risky.
+
+If the `story-builder` subagent is not available, say so, then launch a general subagent with the same prompt.
+"""
+
+on_complete = "Do not push and do not open a pull request. Tell the user to run /clear and then /story <JIRA-KEY> for the review phase."

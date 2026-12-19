@@ -1,0 +1,355 @@
+'use strict';
+// End-to-end tests of the CLI and hooks against throwaway git repos.
+// Run with: npm test
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const PKG = path.join(__dirname, '..');
+const CLI = path.join(PKG, 'bin', 'cli.js');
+const hook = (name) => path.join(PKG, 'hooks', `${name}.js`);
+const c = require('../lib/common');
+const spec = require('../lib/spec');
+const inst = require('../lib/install');
+
+function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
+function write(root, rel, text) { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, text); }
+function sh(cwd, cmd, env = {}) {
+  const r = spawnSync('sh', ['-c', cmd], { cwd, encoding: 'utf8', env: { ...process.env, ...env } });
+  if (r.status !== 0) throw new Error(`${cmd}\n${r.stdout}${r.stderr}`);
+  return r.stdout;
+}
+function node(script, args, { cwd, home, input, env = {} }) {
+  const r = spawnSync('node', [script, ...args], {
+    cwd, encoding: 'utf8', input: input === undefined ? '' : JSON.stringify(input),
+    env: { ...process.env, BDW_HOME: home, ...env },
+  });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* not json */ }
+  return { code: r.status, out: r.stdout, err: r.stderr, json };
+}
+const decision = (r) => r.json && r.json.hookSpecificOutput && r.json.hookSpecificOutput.permissionDecision;
+
+const SPEC = (status, intent = 'Export filtered rows as CSV.') => `---
+title: 'PROJ-7 export'
+status: '${status}' # draft | ready-for-dev | in-progress | in-review | done
+route: 'dispatch'
+---
+
+<frozen-after-approval reason="human-owned intent">
+
+## Intent
+
+**Problem:** ${intent}
+
+</frozen-after-approval>
+
+## Tasks & Acceptance
+- [ ] \`api/app.py\` -- add export
+`;
+
+// A small monorepo: JS front end (turbo), Python API, BMAD installed, e2e tests, a migration.
+function fixture() {
+  const root = tmp('bdw-repo-');
+  const home = tmp('bdw-home-');
+  write(root, 'package.json', JSON.stringify({ name: 'mono', devDependencies: { prettier: '3', eslint: '9', turbo: '2' } }));
+  write(root, 'pnpm-lock.yaml', '');
+  write(root, 'turbo.json', JSON.stringify({ tasks: { lint: {}, typecheck: {}, test: {}, build: {} } }));
+  write(root, 'apps/web/package.json', JSON.stringify({ name: 'web', scripts: { lint: 'eslint .', test: 'vitest run' } }));
+  write(root, 'apps/web/src/App.tsx', 'export const App = () => null;\n');
+  write(root, 'apps/web/playwright.config.ts', 'export default {};\n');
+  write(root, 'apps/web/e2e/login.spec.ts', '// existing e2e\n');
+  write(root, 'services/api/pyproject.toml', '[tool.ruff]\n[tool.mypy]\n[tool.pytest.ini_options]\n[project]\ndependencies=["pytest-testmon"]\n');
+  write(root, 'services/api/app.py', 'x = 1\n');
+  write(root, 'services/api/migrations/0001_init.sql', 'create table t();\n');
+  write(root, '.github/workflows/ci.yml', 'on: push\n');
+  write(root, '.github/pull_request_template.md', '## Summary\n');
+  write(root, '_bmad/_config/manifest.yaml', 'installation:\n  version: 6.12.4\n');
+  write(root, '_bmad/custom/.gitignore', '*.user.toml\n');
+  write(root, '.claude/skills/bmad-build/SKILL.md', '---\nname: bmad-build\n---\n');
+  sh(root, 'git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init');
+  return { root, home };
+}
+
+function initProject(f, checks) {
+  const r = node(CLI, ['init'], { cwd: f.root, home: f.home });
+  assert.strictEqual(r.code, 0, r.err);
+  const cfgPath = node(CLI, ['config'], { cwd: f.root, home: f.home }).out.trim();
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  if (checks) {
+    cfg.checks = checks; cfg.format = [];
+    cfg.frozenTests = { enforce: true, commands: [{ match: ['**/test_*.py'], cwd: '.', run: 'sh ./run-frozen.sh {files}' }] };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+  }
+  return { cfgPath, cfg };
+}
+
+const SPEC_REL = '_bmad-output/implementation-artifacts/spec-proj-7-export.md';
+function approve(f) {
+  const r = node(CLI, ['approve', 'PROJ-7'], { cwd: f.root, home: f.home, env: { BDW_ALLOW_NON_TTY: '1' } });
+  assert.strictEqual(r.code, 0, r.out + r.err);
+}
+
+test('glob matching', () => {
+  assert.ok(c.matchesAny('apps/web/src/a.tsx', ['**/*.{ts,tsx}']));
+  assert.ok(c.matchesAny('a.ts', ['**/*.{ts,tsx}']));
+  assert.ok(!c.matchesAny('a.py', ['**/*.{ts,tsx}']));
+  assert.ok(c.matchesAny('services/api/migrations/1.sql', ['services/api/migrations/**']));
+  assert.ok(!c.matchesAny('services/api/app.py', ['services/api/migrations/**']));
+  assert.ok(!c.matchesAny('src/a/b.py', ['src/*.py']));
+});
+
+test('spec frontmatter and frozen block', () => {
+  const fm = spec.parseFrontmatter(SPEC('ready-for-dev'));
+  assert.strictEqual(fm.status, 'ready-for-dev');
+  assert.strictEqual(fm.route, 'dispatch');
+  assert.match(spec.frozenBlock(SPEC('draft')), /Export filtered rows/);
+  assert.strictEqual(spec.frozenBlock('no block'), null);
+});
+
+test('install merges hooks without touching the user\'s own, and uninstall removes only ours', () => {
+  const dir = tmp('bdw-claude-');
+  write(dir, 'settings.json', JSON.stringify({ model: 'opus', hooks: { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] } }));
+  inst.install(dir);
+  inst.install(dir); // idempotent
+  let st = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.strictEqual(st.model, 'opus');
+  assert.strictEqual(st.hooks.Stop.length, 2);
+  assert.strictEqual(st.hooks.PreToolUse.length, 2);
+  assert.strictEqual(st.hooks.SubagentStop[0].matcher, 'story-builder');
+  for (const f of ['skills/story/SKILL.md', 'skills/story-init/SKILL.md', 'agents/story-builder.md', 'agents/story-explainer.md',
+    'agents/story-reporter.md', 'bmad-dev-workflow/hooks/gate.js', 'bmad-dev-workflow/bin/bdw', 'bmad-dev-workflow/templates/pr-body.md']) {
+    assert.ok(fs.existsSync(path.join(dir, f)), f);
+  }
+  assert.ok(fs.existsSync(path.join(dir, 'settings.json.bdw-backup')));
+  // the installed copy runs on its own
+  assert.match(sh(dir, `node bmad-dev-workflow/bin/cli.js help`), /Jira story to pull request/);
+  inst.uninstall(dir);
+  st = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  assert.deepStrictEqual(st.hooks, { Stop: [{ hooks: [{ type: 'command', command: 'echo mine' }] }] });
+  assert.ok(!fs.existsSync(path.join(dir, 'skills/story')));
+  assert.ok(!fs.existsSync(path.join(dir, 'agents/story-builder.md')));
+});
+
+test('install refuses to touch a broken settings.json', () => {
+  const dir = tmp('bdw-claude-');
+  write(dir, 'settings.json', '{ not json');
+  assert.throws(() => inst.install(dir), /not valid JSON/);
+  assert.ok(!fs.existsSync(path.join(dir, 'bmad-dev-workflow')));
+});
+
+test('init detects the monorepo and writes nothing tracked', () => {
+  const f = fixture();
+  const { cfg } = initProject(f);
+  assert.strictEqual(cfg.defaultBranch, 'main');
+  assert.strictEqual(cfg.jsTool, 'turbo');
+  assert.strictEqual(cfg.bmad.version, '6.12.4');
+  assert.ok(cfg.bmad.hasBuild);
+  const runs = cfg.checks.map((k) => k.run);
+  assert.ok(runs.includes('pnpm exec turbo run lint typecheck test --affected'), runs.join('|'));
+  assert.ok(runs.includes('ruff check .') && runs.includes('mypy .') && runs.includes('pytest -q --testmon'), runs.join('|'));
+  assert.deepStrictEqual(cfg.checks.find((k) => k.run === 'mypy .').cwd, 'services/api');
+  for (const g of ['apps/web/e2e/**', 'services/api/migrations/**', '.github/workflows/**', '_bmad/**']) assert.ok(cfg.protected.includes(g), g);
+  assert.strictEqual(cfg.prTemplate, '.github/pull_request_template.md');
+  assert.ok(cfg.frozenTests.commands.some((k) => k.run === 'pnpm exec playwright test {files}' && k.cwd === 'apps/web'));
+  assert.ok(cfg.format.some((r) => r.run[0].includes('prettier')) && cfg.format.some((r) => r.run[0].includes('ruff format')));
+  assert.match(fs.readFileSync(path.join(f.root, '_bmad/custom/bmad-build.user.toml'), 'utf8'), /story-builder/);
+  assert.strictEqual(sh(f.root, 'git status --porcelain'), '', 'repo must stay clean');
+  // a second init keeps the developer's edits
+  assert.match(node(CLI, ['init'], { cwd: f.root, home: f.home }).out, /Kept existing/);
+});
+
+test('hooks do nothing outside story branches and uninitialised projects', () => {
+  const f = fixture();
+  const edit = { cwd: f.root, tool_name: 'Edit', tool_input: { file_path: path.join(f.root, 'apps/web/e2e/login.spec.ts') } };
+  assert.strictEqual(node(hook('protect'), [], { cwd: f.root, home: f.home, input: edit }).out, '');
+  initProject(f);
+  assert.strictEqual(node(hook('protect'), [], { cwd: f.root, home: f.home, input: edit }).out, '', 'main branch is untouched');
+  assert.strictEqual(node(hook('gate'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, hook_event_name: 'Stop' } }).out, '');
+});
+
+test('protect: approval, protected files, frozen tests, shell commands, Jira', () => {
+  const f = fixture();
+  initProject(f);
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  const run = (input) => node(hook('protect'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, ...input } });
+  const edit = (rel) => run({ tool_name: 'Edit', tool_input: { file_path: path.join(f.root, rel) } });
+  const bash = (command) => run({ tool_name: 'Bash', tool_input: { command } });
+
+  // Before intake the workflow is not active for this key: normal edits pass.
+  assert.strictEqual(edit('services/api/app.py').out, '');
+  // Protected existing files are blocked as soon as we are on a story branch.
+  assert.strictEqual(decision(edit('apps/web/e2e/login.spec.ts')), 'deny');
+  assert.strictEqual(decision(edit('services/api/migrations/0001_init.sql')), 'deny');
+  assert.strictEqual(decision(edit('.github/workflows/ci.yml')), 'deny');
+
+  // Intake done, no spec: source edits are blocked, workflow files are not.
+  write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
+  assert.strictEqual(decision(edit('services/api/app.py')), 'deny');
+  assert.strictEqual(edit('.story/PROJ-7/guide.html').out, '');
+  assert.strictEqual(edit(SPEC_REL).out, '');
+
+  // Spec written but not approved: still blocked, and the builder cannot start.
+  write(f.root, SPEC_REL, SPEC('ready-for-dev'));
+  let r = edit('services/api/app.py');
+  assert.strictEqual(decision(r), 'deny');
+  assert.match(r.out, /bdw approve PROJ-7/);
+  assert.strictEqual(decision(run({ tool_name: 'Agent', tool_input: { subagent_type: 'story-builder' } })), 'deny');
+  assert.strictEqual(run({ tool_name: 'Agent', tool_input: { subagent_type: 'spec-critic' } }).out, '');
+
+  // The agent cannot approve for the human.
+  assert.strictEqual(decision(bash('node ~/.claude/bmad-dev-workflow/bin/cli.js approve PROJ-7')), 'deny');
+  assert.strictEqual(decision(bash('bdw approve PROJ-7')), 'deny');
+  assert.strictEqual(decision(run({ tool_name: 'Write', tool_input: { file_path: path.join(f.home, 'projects/x/approvals/PROJ-7.json') } })), 'deny');
+  assert.strictEqual(decision(edit('.story/PROJ-7/allow-protected.txt')), 'deny');
+  const noTty = node(CLI, ['approve', 'PROJ-7'], { cwd: f.root, home: f.home });
+  assert.strictEqual(noTty.code, 1);
+  assert.match(noTty.err, /own terminal/);
+
+  // Human approves: edits and the builder are allowed.
+  approve(f);
+  assert.strictEqual(edit('services/api/app.py').out, '');
+  assert.strictEqual(edit('services/api/new_module.py').out, '');
+  assert.strictEqual(edit('services/api/migrations/0002_new.sql').out, '', 'new migration files are allowed');
+  assert.strictEqual(run({ tool_name: 'Agent', tool_input: { subagent_type: 'story-builder' } }).out, '');
+
+  // The approved intent changes: blocked again until re-approved.
+  write(f.root, SPEC_REL, SPEC('in-progress', 'Export ALL rows, ignoring filters.'));
+  assert.match(edit('services/api/app.py').out, /changed after it was approved/);
+  approve(f);
+  assert.strictEqual(edit('services/api/app.py').out, '');
+
+  // The human can allow one protected file.
+  write(f.root, '.story/PROJ-7/allow-protected.txt', 'services/api/migrations/0001_init.sql\n');
+  assert.strictEqual(edit('services/api/migrations/0001_init.sql').out, '');
+  assert.strictEqual(decision(edit('apps/web/e2e/login.spec.ts')), 'deny');
+
+  // Frozen acceptance tests.
+  write(f.root, 'services/api/tests/test_export.py', 'def test_export(): assert False\n');
+  sh(f.root, 'git add services && git -c user.email=t@t -c user.name=t commit -qm "tests Refs: PROJ-7" && git tag frozen/story/PROJ-7-export');
+  r = edit('services/api/tests/test_export.py');
+  assert.strictEqual(decision(r), 'deny');
+  assert.match(r.out, /frozen acceptance test/);
+
+  // Shell commands.
+  assert.strictEqual(decision(bash('git push -u origin HEAD')), 'ask');
+  assert.strictEqual(decision(bash('git push --force origin HEAD')), 'deny');
+  assert.strictEqual(decision(bash('git commit --no-verify -m x')), 'deny');
+  assert.strictEqual(decision(bash('git tag -d frozen/story/PROJ-7-export')), 'deny');
+  assert.strictEqual(decision(bash('gh pr create --draft --title x')), 'ask');
+  assert.strictEqual(bash('git status && pytest -q').out, '');
+  assert.strictEqual(bash('git commit -m "feat: export Refs: PROJ-7"').out, '');
+
+  // Jira: reads pass, writes ask.
+  assert.strictEqual(run({ tool_name: 'mcp__atlassian__getJiraIssue', tool_input: {} }).out, '');
+  assert.strictEqual(decision(run({ tool_name: 'mcp__atlassian__transitionJiraIssue', tool_input: {} })), 'ask');
+  assert.strictEqual(decision(run({ tool_name: 'mcp__claude_ai_Atlassian__addOrEditJiraIssueComment', tool_input: {} })), 'ask');
+});
+
+test('gate: blocks a red builder, passes a green one, catches tampering', () => {
+  const f = fixture();
+  initProject(f, [{ name: 'py tests', when: ['services/api/**/*.py'], cwd: '.', run: 'sh ./run-checks.sh' }]);
+  write(f.root, 'run-checks.sh', 'grep -q "x = 2" services/api/app.py || { echo "FAILED test_value: expected 2"; exit 1; }\n');
+  write(f.root, 'run-frozen.sh', 'echo "ran $@" >> frozen.log\ngrep -q "export" services/api/app.py || { echo "FAILED test_export"; exit 1; }\n');
+  sh(f.root, 'git add -A && git -c user.email=t@t -c user.name=t commit -qm scripts && git checkout -q -b story/PROJ-7-export');
+  write(f.root, '.story/PROJ-7/intent.md', '# PROJ-7\n');
+  write(f.root, SPEC_REL, SPEC('ready-for-dev'));
+  approve(f);
+  write(f.root, 'services/api/tests/test_export.py', 'def test_export(): assert False\n');
+  sh(f.root, 'git add services && git -c user.email=t@t -c user.name=t commit -qm "tests" && git tag frozen/story/PROJ-7-export');
+  const gate = (extra = {}) => node(hook('gate'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, hook_event_name: 'Stop', ...extra } });
+  const builder = { hook_event_name: 'SubagentStop', agent_type: 'story-builder' };
+
+  // Approved, tests red, nothing built: the main session may stop (red phase).
+  assert.strictEqual(gate().out, '');
+  // Other subagents are never gated.
+  assert.strictEqual(gate({ hook_event_name: 'SubagentStop', agent_type: 'acceptance-writer' }).out, '');
+
+  // Builder tries to finish with failing checks.
+  write(f.root, 'services/api/app.py', 'x = 3\n');
+  let r = gate(builder);
+  assert.strictEqual(r.json.decision, 'block');
+  assert.match(r.json.reason, /py tests failed/);
+  assert.match(r.json.reason, /FAILED test_value/);
+  assert.match(r.json.reason, /Frozen acceptance tests failed/);
+
+  // Builder "fixes" it by editing the frozen test through the shell.
+  write(f.root, 'services/api/app.py', 'x = 2\nexport = True\n');
+  write(f.root, 'services/api/tests/test_export.py', 'def test_export(): assert True\n');
+  r = gate(builder);
+  assert.strictEqual(r.json.decision, 'block');
+  assert.match(r.json.reason, /Frozen acceptance tests were changed/);
+  sh(f.root, 'git checkout frozen/story/PROJ-7-export -- services/api/tests/test_export.py');
+
+  // Builder edits an existing migration through the shell.
+  fs.appendFileSync(path.join(f.root, 'services/api/migrations/0001_init.sql'), '-- sneaky\n');
+  r = gate(builder);
+  assert.match(r.json.reason, /Protected existing files were changed: services\/api\/migrations\/0001_init.sql/);
+  sh(f.root, 'git checkout -- services/api/migrations/0001_init.sql');
+
+  // Green: passes, frozen tests were run with the right file, and the result is cached.
+  fs.rmSync(path.join(f.root, 'frozen.log'), { force: true });
+  r = gate(builder);
+  assert.strictEqual(r.out, '', r.out);
+  assert.match(fs.readFileSync(path.join(f.root, 'frozen.log'), 'utf8'), /ran services\/api\/tests\/test_export.py/);
+  fs.rmSync(path.join(f.root, 'frozen.log'));
+  assert.strictEqual(gate(builder).out, '');
+  assert.ok(!fs.existsSync(path.join(f.root, 'frozen.log')), 'unchanged tree is not re-checked');
+
+  // Built story: the main session is gated too.
+  write(f.root, SPEC_REL, SPEC('done'));
+  assert.strictEqual(gate().out, '');
+  write(f.root, 'services/api/app.py', 'x = 9\nexport = True\n');
+  assert.strictEqual(gate().json.decision, 'block');
+  write(f.root, 'services/api/app.py', 'x = 2\nexport = True\n');
+
+  // Approved intent changed after approval: say it once, then let the turn end with a warning.
+  write(f.root, SPEC_REL, SPEC('done', 'Something else entirely.'));
+  r = gate();
+  assert.strictEqual(r.json.decision, 'block');
+  assert.match(r.json.reason, /changed after approval/);
+  r = gate({ stop_hook_active: true });
+  assert.ok(r.json.systemMessage && !r.json.decision);
+});
+
+test('status reports the phase', () => {
+  const f = fixture();
+  initProject(f);
+  const status = () => node(CLI, ['status', 'proj-7'], { cwd: f.root, home: f.home }).json;
+  assert.strictEqual(status().phase, 'A');
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  write(f.root, SPEC_REL, SPEC('draft'));
+  assert.strictEqual(status().phase, 'A');
+  write(f.root, SPEC_REL, SPEC('ready-for-dev'));
+  let s = status();
+  assert.strictEqual(s.phase, 'A');
+  assert.strictEqual(s.approval, 'missing');
+  approve(f);
+  s = status();
+  assert.strictEqual(s.phase, 'B');
+  assert.strictEqual(s.spec.path, SPEC_REL);
+  assert.strictEqual(s.frozenTestsTagged, false);
+  write(f.root, SPEC_REL, SPEC('done'));
+  assert.strictEqual(status().phase, 'C');
+  assert.strictEqual(status().prTemplate, '.github/pull_request_template.md');
+});
+
+test('format hook reports lint errors and skips missing tools', () => {
+  const f = fixture();
+  const { cfgPath, cfg } = initProject(f);
+  cfg.format = [
+    { match: ['**/*.py'], cwd: { nearest: 'pyproject.toml' }, run: ['definitely-not-installed-tool {file}', 'sh -c \'grep -q bad "$0" && { echo "E999 bad code in $0"; exit 1; } || exit 0\' {file}'] },
+  ];
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg));
+  sh(f.root, 'git checkout -q -b story/PROJ-7-export');
+  const run = (rel) => node(hook('format'), [], { cwd: f.root, home: f.home, input: { cwd: f.root, tool_name: 'Edit', tool_input: { file_path: path.join(f.root, rel) } } });
+  assert.strictEqual(run('services/api/app.py').code, 0);
+  write(f.root, 'services/api/app.py', 'bad\n');
+  const r = run('services/api/app.py');
+  assert.strictEqual(r.code, 2);
+  assert.match(r.err, /E999 bad code in app.py/);
+  assert.strictEqual(run('apps/web/src/App.tsx').code, 0, 'no rule for this file');
+});

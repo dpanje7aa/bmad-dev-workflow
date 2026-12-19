@@ -1,0 +1,176 @@
+# bmad-dev-workflow
+
+Takes a Jira story to a draft pull request in Claude Code, for projects that use **BMAD v6** (v6.11 or newer).
+
+BMAD's own `bmad-build` skill does the core work: it reads the repo, writes a spec, stops for your approval, builds, and reviews. This package adds what BMAD v6 leaves out:
+
+- **A bridge from Jira.** `/story PROJ-123` pulls the story and saves it word for word as the build's intent.
+- **Gates the agent cannot talk past.** BMAD's approval and "done" rules are instructions in a prompt. Here they are hooks: no source edit until *you* approve the spec, no "done" until checks pass, no editing the tests that define done.
+- **A model for each job.** Opus writes and critiques the spec, writes the acceptance tests and reviews. Sonnet builds. Haiku explains and reports.
+- **Two things to read.** A visual guide of the story and spec before you approve, and a brief report after the reviewers finish.
+
+It never installs BMAD or Ponytail. Those are your installs; the workflow uses them.
+
+## What one story looks like
+
+You type `/story PROJ-123` three times, with `/clear` between. Files on disk carry the work across sessions.
+
+| Session | What runs | Model | What you do |
+|---|---|---|---|
+| **A. Spec** | Story pulled from Jira → `.story/PROJ-123/intent.md`. Branch `story/PROJ-123-…`. `bmad-build` writes the spec. `spec-critic` checks it against the story and the code. `story-explainer` writes `.story/PROJ-123/guide.html`. | Opus (session), Opus critic, Haiku guide | Answer BMAD's questions. Read the guide and the spec. Run `bdw approve PROJ-123` **in your own terminal**. Choose "Approve and stop". |
+| **B. Build** | `acceptance-writer` writes failing tests; they are committed and tagged `frozen/<branch>`. `bmad-build` resumes and hands the work to `story-builder`. A hook refuses to let the builder finish while lint, types, affected tests or the frozen tests fail. | Opus tests, Sonnet builder (high effort) | Check each test fails for the right reason. |
+| **C. Review and PR** | Four reviewers, report only: `bmad-code-review`, Claude Code `/code-review` and `/security-review`, Ponytail review. One merged findings table. `story-reporter` writes a brief report. `pr-scribe` drafts the PR text. Draft PR opened, Jira updated. | Opus reviews, Haiku report and PR text | Decide which findings to fix. Do your own review. Write "Why" and "What changed". Confirm the push and the Jira update. |
+
+## Requirements
+
+- macOS or Linux, Node 18+, git, the [GitHub CLI](https://cli.github.com) (`gh`)
+- Claude Code with Opus 5.5, Sonnet 5.5 and Haiku 5.5
+- BMAD v6.11+ installed in the project (`npx bmad-method@6 install`), and `uv`, which BMAD's skills need
+- The Atlassian connector in Claude Code (check with `/mcp`), or the `acli` command-line tool
+- Optional but expected: the **Ponytail review skill**, installed by you:
+  `npx -y skills add DietrichGebert/ponytail --skill ponytail-review --agent claude-code`
+  If you install the full Ponytail plugin instead, set `PONYTAIL_DEFAULT_MODE=off` so its minimal-code mode does not quietly change how BMAD's spec writer and the builder behave.
+
+## Install (once per computer)
+
+From GitHub, without cloning:
+
+```bash
+npx github:dpanje7aa/bmad-dev-workflow install
+```
+
+Or from a clone:
+
+```bash
+git clone https://github.com/dpanje7aa/bmad-dev-workflow.git
+node bmad-dev-workflow/bin/cli.js install
+```
+
+This copies two skills (`/story`, `/story-init`), six agents and the hook scripts into `~/.claude`, and registers the hooks in `~/.claude/settings.json` (a backup is kept as `settings.json.bdw-backup`). Use `--claude-dir DIR` to install somewhere else, for example one project's `.claude` folder.
+
+To type `bdw` instead of the long path:
+
+```bash
+ln -s ~/.claude/bmad-dev-workflow/bin/bdw /usr/local/bin/bdw
+```
+
+The hooks do nothing in a project you have not set up, and nothing outside `story/…` branches.
+
+## Set up a project (once per repo)
+
+In Claude Code, inside the repo:
+
+```
+/story-init
+```
+
+It detects the default branch, Nx or Turborepo, the lint, type and test commands, formatters, end-to-end test and migration folders, the PR template and the BMAD install. Then it checks them against your CI config and tells you what to correct. Read the result: **the gate runs exactly the commands in that config.**
+
+Nothing is committed to the repo:
+
+- the config lives in `~/.bmad-dev-workflow/projects/<repo>/config.json`
+- `.story/` (per-story working files) is added to this clone's `.git/info/exclude`
+- `_bmad/custom/bmad-build.user.toml` is BMAD's own personal override file, which BMAD keeps out of git. It routes the build to the `story-builder` agent.
+
+`bdw doctor` lists anything still missing.
+
+## Run a story
+
+```
+/story PROJ-123      # session A: spec
+/clear
+/story PROJ-123      # session B: tests and build
+/clear
+/story PROJ-123      # session C: review, report, PR
+```
+
+`/story` works out which session you are in from the spec's status on disk.
+
+**Approving the spec.** Run this yourself, in a terminal, when BMAD reaches its checkpoint:
+
+```bash
+bdw approve PROJ-123
+```
+
+It prints the part of the spec you are approving (the `<frozen-after-approval>` block) and asks you to confirm. Until you do, a hook blocks every source edit on the branch and blocks the builder from starting. If that part of the spec changes later, the block returns until you approve again. The agent cannot run this command: it needs a real terminal, and a hook denies it.
+
+**Allowing a protected file.** If a story really must change an existing end-to-end test, migration or CI file, add its path, one per line, to `.story/PROJ-123/allow-protected.txt`. Only you can edit that file.
+
+## What the hooks enforce
+
+| Hook | When | What it does |
+|---|---|---|
+| `protect` | before an edit, shell command, agent launch or Jira call | Blocks source edits and the builder until the spec is approved. Blocks edits to frozen acceptance tests and to existing protected files. Blocks force-push, `--no-verify` and moving `frozen/` tags. Asks you before `git push`, `gh pr …` and Jira writes. |
+| `format` | after each edit | Runs the project's formatter and linter on that one file and sends lint errors back to Claude. |
+| `gate` | when the builder, or the main session on a built story, tries to finish | Refuses unless frozen tests are untouched and passing, protected files are unchanged, the approval still matches, and the affected lint, type and test checks pass. A tree that already passed is not re-checked. |
+
+## The agents
+
+| Agent | Model · effort | Job |
+|---|---|---|
+| `spec-critic` | Opus 5.5 · high, read-only | Checks the spec against the Jira story and the code before you approve |
+| `story-explainer` | Haiku 5.5 · medium | Writes the visual guide (`guide.html`) |
+| `acceptance-writer` | Opus 5.5 · high | Writes failing acceptance tests before any code |
+| `story-builder` | Sonnet 5.5 · high | Implements the approved spec |
+| `story-reporter` | Haiku 5.5 · medium | Writes the brief post-review report (`report.md`) |
+| `pr-scribe` | Haiku 5.5 · medium | Drafts the PR description (`pr.md`) |
+
+Run your main session on Opus 5.5 at high effort: BMAD's reviewers inherit the session's model.
+
+## The project config
+
+`bdw config` prints its path. The parts you are most likely to edit:
+
+```jsonc
+{
+  "defaultBranch": "main",
+  "branchPrefix": "story/",
+  // run on each edited file; {file} is the file, cwd may be {"nearest": "package.json"}
+  "format": [{ "match": ["**/*.py"], "cwd": {"nearest": "pyproject.toml"}, "run": ["ruff format {file}"] }],
+  // run by the gate when a changed file matches "when"; {base} is the merge-base commit
+  "checks": [
+    { "name": "js: turbo affected", "when": ["**/*.{ts,tsx}"], "cwd": ".", "run": "pnpm exec turbo run lint typecheck test --affected" },
+    { "name": "py tests: services/api", "when": ["services/api/**/*.py"], "cwd": "services/api", "run": "pytest -q --testmon" }
+  ],
+  // how to run the frozen acceptance tests; {files} is the list of frozen test files
+  "frozenTests": { "enforce": true, "commands": [{ "match": ["**/*.spec.ts"], "cwd": "apps/web", "run": "pnpm exec playwright test {files}" }] },
+  // existing files matching these cannot be changed by the agent
+  "protected": ["apps/web/e2e/**", "services/api/migrations/**", ".github/workflows/**"],
+  "timeouts": { "checkSeconds": 900, "formatSeconds": 60 }
+}
+```
+
+Affected-only checks have blind spots (SQL files, fixtures, the boundary between JavaScript and Python). The full suite in CI stays the final judge.
+
+## What has been tested, and what has not
+
+Tested (`npm test`, plus runs in Claude Code 2.1.353):
+
+- the installer, including merging into an existing `settings.json` and a clean uninstall
+- tooling detection on a sample monorepo (Turborepo, pnpm, a Python API, Playwright, BMAD 6.12.4)
+- every hook decision: the approval block, protected files, frozen tests, shell commands, Jira writes, a red and a green gate, tampering through the shell
+- in real Claude Code: `/story` loads and reads the story state, all six agents are recognised, and the approval hook blocks an edit
+- the spec format, statuses, checkpoint options and override file were read from BMAD's v6.12.4 source
+
+Not yet tested: a full story against a real BMAD install, a real Jira and a real repo. Treat your first story as the test, on something small. Things to watch on that run:
+
+- that BMAD honours the override and builds with `story-builder` (the subagent's transcript shows its model)
+- that the detected check commands are the right ones and fast enough
+- whether `/story` can start `/code-review` and `/security-review` itself, or asks you to type them
+- how long four reviewers take
+
+## Limits worth knowing
+
+- Checks on shell commands are pattern matches. They stop accidents and shortcuts, not a determined agent. The gate re-checks results (changed protected files, changed frozen tests) for that reason, and CI and your own review remain the last line.
+- Claude Code overrides a blocking Stop hook after 8 blocks in a row with no tool call in between.
+- Hooks do not run in `claude -p --bare` sessions.
+- If subagents run in the background in your setup and the flow feels disjointed, set `"env": {"CLAUDE_CODE_FORK_SUBAGENT": "0"}` in your Claude Code settings so the session waits for each one.
+- Four reviewers always find something. Fix what is wrong; do not fix everything.
+
+## Uninstall
+
+```bash
+bdw uninstall          # or: node ~/.claude/bmad-dev-workflow/bin/cli.js uninstall
+```
+
+Removes the skills, agents, scripts and hook entries. Your other hooks and settings are left alone. Per-project config stays in `~/.bmad-dev-workflow/` until you delete it.

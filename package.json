@@ -1,0 +1,25 @@
+{
+  "name": "bmad-dev-workflow",
+  "version": "0.1.0",
+  "description": "Jira story to pull request for BMAD v6 projects in Claude Code: one /story command, pinned agents, and hooks that enforce approval, protected tests and green checks.",
+  "bin": {
+    "bmad-dev-workflow": "bin/cli.js",
+    "bdw": "bin/cli.js"
+  },
+  "files": [
+    "bin",
+    "lib",
+    "hooks",
+    "skills",
+    "agents",
+    "templates",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true
+}
