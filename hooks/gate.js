@@ -28,15 +28,25 @@ function signature(ctx, base, extra) {
   return c.sha256([diff, untracked, JSON.stringify(ctx.config), extra].join('\u0000'));
 }
 
+// Nothing could be checked. Say so once, then let the turn end with a visible
+// warning: the agent cannot always repair this itself.
+function cannotCheck(input, reason) {
+  const text = `bmad-dev-workflow could not check this work: ${reason}. Nothing here counts as verified.`;
+  c.emit(JSON.stringify(input.stop_hook_active ? { systemMessage: text } : { decision: 'block', reason: `${text} Tell the user exactly this, then stop.` }));
+  process.exit(0);
+}
+
+let input = {};
 function main() {
-  let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
-  const ctx = c.loadContext(c.nativePath(input.cwd));
-  if (!ctx || !ctx.storyBranch) process.exit(0);
   const event = input.hook_event_name || 'Stop';
   const isBuilder = event === 'SubagentStop' && input.agent_type === 'story-builder';
   if (event === 'SubagentStop' && !isBuilder) process.exit(0);
+  const { ctx, broken } = c.hookContext(input.cwd);
+  if (broken) cannotCheck(input, broken);
+  if (!ctx || !ctx.storyBranch) process.exit(0);
   const base = c.baseCommit(ctx);
+  if (!base && ctx.guest) cannotCheck(input, `cannot find where this branch left ${ctx.config.defaultBranch}`);
   if (!base) process.exit(0);
 
   const specs = s.findSpecs(ctx, ctx.key);
@@ -130,6 +140,7 @@ function main() {
 }
 
 try { main(); } catch (e) {
+  if (fs.existsSync(c.sandboxMarkerPath())) cannotCheck(input, `the gate itself failed (${e.message})`);
   process.stderr.write(`bmad-dev-workflow gate hook error (ignored): ${e.message}\n`);
   process.exit(0);
 }

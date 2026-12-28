@@ -9,6 +9,7 @@ BMAD's own `bmad-build` skill does the core work: it reads the repo, writes a sp
 - **A model for each job.** Opus writes and critiques the spec, writes the acceptance tests and reviews. Sonnet builds and runs the Ponytail review. Haiku explains and reports.
 - **Review sized to the change.** BMAD's review is not run twice on the same code, and a small low-risk change gets a lighter `/code-review` than a migration.
 - **A worktree per story, and a draft PR that is followed up.** Each story gets its own git worktree. The PR opens as a draft, and a last session reads CI, Sonar and Copilot results and handles them with you.
+- **Optionally, a Docker sandbox per story.** Claude then works inside a small virtual machine, and pushes, pull requests and Jira stay on your computer. See [Docker sandboxes](#docker-sandboxes).
 - **Two things to read.** A visual guide of the story and spec before you approve, and a brief report after the reviewers finish.
 
 It never installs BMAD or Ponytail. Those are your installs; the workflow uses them.
@@ -60,7 +61,7 @@ ln -s ~/.claude/bmad-dev-workflow/bin/bdw /usr/local/bin/bdw
 
 On Windows, add the folder `%USERPROFILE%\.claude\bmad-dev-workflow\bin` to your PATH. It holds `bdw.cmd`, which works in PowerShell and Command Prompt.
 
-The hooks do nothing in a project you have not set up, and nothing outside `story/…` branches.
+The hooks do nothing in a project you have not set up. Outside `story/…` branches they only guard approvals and sandbox pushes.
 
 ## Set up a project (once per repo)
 
@@ -118,13 +119,66 @@ It prints the part of the spec you are approving (the `<frozen-after-approval>` 
 
 **Allowing a protected file.** If a story really must change an existing end-to-end test, migration or CI file, add its path, one per line, to `.story/PROJ-123/allow-protected.txt`. Only you can edit that file.
 
+## Docker sandboxes
+
+Off by default. When it is on, `/story-worktree PROJ-123` creates a Docker sandbox for the story instead of a worktree, and `/story PROJ-123` drives it from your main checkout. The commands you type stay the same.
+
+**Turn it on.** Install [Docker Sandboxes](https://docs.docker.com/sandboxes-cli/install/) (Windows 11: enable Windows Hypervisor Platform, then `winget install -h Docker.sbx`; Docker Desktop is not needed). Then, once:
+
+```bash
+sbx login
+sbx policy init balanced     # the network is closed except for a basic list
+sbx secret set anthropic     # the API key stays on your computer
+bdw init --sandbox           # in each project
+```
+
+**What `/story-worktree` does then:**
+
+1. Makes a clone in `../<repo>-stories/PROJ-123` with only the default branch and the story's branch. It is a clone and not a worktree because a worktree's `.git` points at the main checkout, which the sandbox cannot see: git and every hook would stop working.
+2. Creates the sandbox with that folder in it. Edits show up in the folder on your computer as they happen.
+3. Inside it: installs `uv` if missing, this workflow with its hooks, and your project's config; then runs `worktree.setup` and `sandbox.setup`.
+4. Checks from the inside that git, the branch, the config and the hooks work. If they do not, the story does not start. If a step fails, run the command again: it continues from there.
+
+**Who does what.** Claude in the sandbox writes the spec, tests and code, and reviews them. The session on your computer passes its questions to you and your answers back, reads Jira, and pushes and opens the PR when you say so. You approve the spec with the same `bdw approve PROJ-123` in your own terminal. That approval is recorded on your computer, and a push is refused if the spec no longer matches it, if there are commits you have not been shown, or, unless you agree, if protected or CI files changed.
+
+```bash
+bdw sandbox open PROJ-123    # work in the sandbox yourself, in this terminal
+bdw sandbox diff PROJ-123    # what changed, committed or not
+bdw sandbox fetch PROJ-123   # bring its commits here as a local branch
+bdw sandbox rm PROJ-123      # remove it, after saving its commits
+```
+
+**Your own setup.** Everything specific to your project goes under `sandbox` in the project config:
+
+```jsonc
+"sandbox": {
+  "enabled": true,
+  "dir": "",                                  // where the clones go; empty: ../<repo>-stories
+  "copy": [".env.test"],                      // untracked files to copy in, on top of worktree.copy
+  "setup": [{ "cwd": ".", "run": "docker compose up -d" }],  // after worktree.setup, on Linux
+  "allowNetwork": ["registry.example.com"],   // hosts this project's sandboxes may reach
+  "createArgs": ["--memory", "8g"],           // extra arguments for sbx create
+  "config": {},                               // project config values that differ in the sandbox
+  "launch": "run"                             // or "exec", if starting Claude with sbx run fails
+}
+```
+
+- The sandbox runs Linux. If a check or setup command only works on Windows, put the Linux one under `sandbox.config`, for example `"config": { "checks": [ … ] }`.
+- Do not copy in production credentials. Claude runs there without permission prompts and can read every file.
+- Each sandbox has its own Docker engine. It cannot see containers that run on your computer.
+- Treat the clone's folder as untrusted. Open it in VS Code's restricted mode, and do not run git, scripts or tests in it on your computer. To review with your own tools, use the branch that `bdw sandbox fetch` brings.
+- One story is either in a worktree or in a sandbox. Stories already in a worktree stay there. `bdw worktree KEY --sandbox` or `--no-sandbox` chooses for one story.
+
 ## What the hooks enforce
 
 | Hook | When | What it does |
 |---|---|---|
 | `protect` | before an edit, shell command, agent launch or Jira call | Blocks source edits and the builder until the spec is approved. Blocks edits to frozen acceptance tests and to existing protected files. Blocks force-push, `--no-verify` and moving `frozen/` tags. Asks you before `git push`, any `gh pr` command that changes a PR, GitHub API writes and Jira writes. |
+| `protect`, in a sandbox | the same | Denies what it would otherwise ask about (pushes, PR changes, Jira writes): those happen on your computer. Blocks edits and commits if git or the config cannot be read, or if the session leaves the story's branch. |
 | `format` | after each edit | Runs the project's formatter and linter on that one file and sends lint errors back to Claude. |
-| `gate` | when the builder, or the main session on a built story, tries to finish | Refuses unless frozen tests are untouched and passing, protected files are unchanged, the approval still matches, and the affected lint, type and test checks pass. A tree that already passed is not re-checked. |
+| `gate` | when the builder, or the main session on a built story, tries to finish | Refuses unless frozen tests are untouched and passing, protected files are unchanged, the approval still matches, and the affected lint, type and test checks pass. A tree that already passed is not re-checked. In a sandbox it also refuses when it cannot check. |
+
+If a folder holds a story (it has `.story/`) but git cannot read it, the hooks block edits and say why, instead of switching themselves off. In the main checkout they also protect the approval records and ask before `bdw sandbox push` and `bdw sandbox rm`.
 
 ## The agents
 
@@ -216,7 +270,9 @@ Tested (`npm test`, run on Linux, macOS and Windows on every push, plus runs in 
 - in real Claude Code: `/story-worktree` creates the worktree and moves the session into it, `/story` run from the main checkout switches into the story's worktree, and the builder agent can invoke `/simplify` (the invocation only, not a real cleanup)
 - the spec format, statuses, checkpoint options and override file were read from BMAD's v6.12.4 source
 
-Not yet tested: a full story against a real BMAD install, a real Jira and a real repo. Treat your first story as the test, on something small. Things to watch on that run:
+- the Docker sandbox path, against a stand-in for `sbx`: creating and resuming, the hooks inside it, approval, fetch, push, the PR and removal
+
+Not yet tested: **anything with the real `sbx`**, on any system. Its documentation does not say whether Claude can be started in it without a terminal, which `/story` relies on to pass messages (try `"launch": "exec"`, or `bdw sandbox open`), or how a Windows folder appears inside it. Also not yet tested: a full story against a real BMAD install, a real Jira and a real repo. Treat your first story as the test, on something small. Things to watch on that run:
 
 - that BMAD honours the override and builds with `story-builder` (the subagent's transcript shows its model)
 - that the detected check commands are the right ones and fast enough

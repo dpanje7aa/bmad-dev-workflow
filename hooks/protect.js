@@ -7,8 +7,11 @@
 //     the spec (and again if the approved part of the spec changes);
 //   - keeps approval records and the human-owned allow list out of the
 //     agent's reach;
-//   - asks the human before git push, PR creation and Jira writes.
-// Anywhere else it does nothing. Pattern checks on shell commands are a speed
+//   - asks the human before git push, PR creation and Jira writes. Inside a
+//     story's Docker sandbox it denies them: those happen on the host.
+// If a story is here but git or the config cannot be read, it blocks edits
+// instead of staying silent. In the rest of an initialised project it only
+// guards approvals and the push from a sandbox. Anywhere else it does nothing. Pattern checks on shell commands are a speed
 // bump, not a security boundary: the Stop gate re-checks the results.
 const fs = require('fs');
 const path = require('path');
@@ -22,7 +25,11 @@ function decide(decision, reason) {
   process.exit(0);
 }
 const deny = (reason) => decide('deny', `bmad-dev-workflow: ${reason}`);
-const ask = (reason) => decide('ask', `bmad-dev-workflow: ${reason}`);
+// Claude runs without permission prompts in a sandbox, so there "ask" is "deny".
+let inSandbox = false;
+const ask = (reason) => (inSandbox
+  ? deny(`not from inside the sandbox (${reason}) Pushes, pull requests and Jira are done on the user's computer. Stop and say the story is ready for that step.`)
+  : decide('ask', `bmad-dev-workflow: ${reason}`));
 
 function approveCommand(ctx) {
   return `bdw approve ${ctx.key}   (or: node "${path.join(__dirname, '..', 'bin', 'cli.js')}" approve ${ctx.key})`;
@@ -73,11 +80,17 @@ function checkFile(ctx, file) {
 // Shell commands, from the Bash tool or the PowerShell tool.
 const WRITES = /(>|\b(tee|rm|mv|cp|sed|touch|del|copy|move|ren|ni|sc|ac|Set-Content|Add-Content|Out-File|Clear-Content|Copy-Item|Move-Item|Remove-Item|Rename-Item|New-Item)\b)/i;
 
-function checkBash(ctx, command) {
-  const cmd = String(command || '');
-  if (/\b(bdw(\.cmd)?|bmad-dev-workflow|cli\.js)["']?\s+approve\b/i.test(cmd)) {
+const TOOL = String.raw`\b(bdw(\.cmd)?|bmad-dev-workflow|cli\.js)["']?\s+`;
+const isTool = (cmd, sub) => new RegExp(TOOL + sub, 'i').test(cmd);
+function checkApproval(cmd) {
+  if (isTool(cmd, String.raw`(approve|sandbox-(approve|setup))\b`)) {
     deny('only the human approves a spec. Ask the user to run the approve command in their own terminal.');
   }
+}
+
+function checkBash(ctx, command) {
+  const cmd = String(command || '');
+  checkApproval(cmd);
   if (cmd.includes('.bmad-dev-workflow') && WRITES.test(cmd)) {
     deny('approval records and project config are human-owned. Do not write to them.');
   }
@@ -95,20 +108,57 @@ function checkBash(ctx, command) {
   if (/\bacli\s+jira\s+workitem\s+(transition|comment-create|edit|create|delete|assign)\b/.test(cmd)) ask('write to Jira?');
 }
 
+// A story is here, but nothing about it can be checked.
+function blocked(cwd, h, tool, ti) {
+  const why = `${h.broken}. The story's safeguards cannot work, so this is blocked. Tell the user exactly this.`;
+  if (EDITS.includes(tool)) {
+    const file = ti.file_path || ti.notebook_path;
+    if (file && (c.isInside(c.homeDir(), c.nativePath(file)) || c.relToRoot(h.root, path.resolve(cwd || h.root, c.nativePath(file))))) deny(why);
+  } else if (SHELLS.includes(tool)) {
+    if (/\bgit\s+(commit|push)\b/.test(String(ti.command || ''))) deny(why);
+    checkBash({ branch: '(unknown)', key: (h.guest || {}).key }, ti.command);
+  } else if (AGENTS.includes(tool) && ti.subagent_type === 'story-builder') deny(why);
+  process.exit(0);
+}
+
+// An initialised project, but not a story branch: usually the main checkout,
+// where a session may be driving a story's sandbox.
+function mainCheckout(ctx, cwd, tool, ti) {
+  const approvals = path.join(ctx.stateDir, 'approvals');
+  if (EDITS.includes(tool)) {
+    const file = ti.file_path || ti.notebook_path;
+    if (file && c.isInside(approvals, path.resolve(cwd || ctx.root, c.nativePath(file)))) deny('approval records are human-owned. Do not edit them.');
+  } else if (SHELLS.includes(tool)) {
+    const cmd = String(ti.command || '');
+    checkApproval(cmd);
+    if (/\.bmad-dev-workflow[^|;&]*approvals/.test(cmd) && WRITES.test(cmd)) deny('approval records are human-owned. Do not write to them.');
+    if (isTool(cmd, String.raw`sandbox\s+push\b`)) ask('push the story branch to the remote?');
+    if (isTool(cmd, String.raw`sandbox\s+rm\b`)) ask('remove the story\'s sandbox?');
+  }
+}
+
+const EDITS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+const SHELLS = ['Bash', 'PowerShell'];
+const AGENTS = ['Agent', 'Task'];
+
 function main() {
   let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
   const cwd = c.nativePath(input.cwd);
-  const ctx = c.loadContext(cwd);
-  if (!ctx || !ctx.storyBranch) process.exit(0);
   const tool = input.tool_name || '';
   const ti = input.tool_input || {};
-  if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool)) {
+  const h = c.hookContext(cwd);
+  inSandbox = !!h.guest;
+  if (h.broken) blocked(cwd, h, tool, ti);
+  const ctx = h.ctx;
+  if (!ctx) process.exit(0);
+  if (!ctx.storyBranch) { mainCheckout(ctx, cwd, tool, ti); process.exit(0); }
+  if (EDITS.includes(tool)) {
     const file = ti.file_path || ti.notebook_path;
     if (file) checkFile(ctx, path.resolve(cwd || ctx.root, c.nativePath(file)));
-  } else if (tool === 'Bash' || tool === 'PowerShell') {
+  } else if (SHELLS.includes(tool)) {
     checkBash(ctx, ti.command);
-  } else if (tool === 'Agent' || tool === 'Task') {
+  } else if (AGENTS.includes(tool)) {
     if (ti.subagent_type === 'story-builder') requireApproval(ctx, 'Starting the builder');
   } else if (/^mcp__/.test(tool) && /jira|atlassian/i.test(tool)
       && /(transition|addOrEdit|edit|create|update|delete|comment|assign|worklog)/i.test(tool.split('__').pop())) {
@@ -118,7 +168,9 @@ function main() {
 }
 
 try { main(); } catch (e) {
-  // Never break a session because the hook itself failed.
+  // Never break a session because the hook itself failed. In a sandbox this hook
+  // is the only guard, so there a failure blocks.
+  if (fs.existsSync(c.sandboxMarkerPath())) deny(`the protect hook failed (${e.message}). Tell the user exactly this.`);
   process.stderr.write(`bmad-dev-workflow protect hook error (ignored): ${e.message}\n`);
   process.exit(0);
 }

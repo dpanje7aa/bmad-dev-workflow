@@ -24,7 +24,7 @@ function main() {
   let input = {};
   try { input = JSON.parse(c.readStdin() || '{}'); } catch { process.exit(0); }
   const cwdIn = c.nativePath(input.cwd);
-  const ctx = c.loadContext(cwdIn);
+  const { ctx } = c.hookContext(cwdIn);
   if (!ctx || !ctx.storyBranch) process.exit(0);
   const file = c.nativePath((input.tool_input || {}).file_path);
   if (!file) process.exit(0);

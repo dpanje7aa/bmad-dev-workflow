@@ -23,6 +23,8 @@ You are running one phase of the bmad-dev-workflow for Jira story **$key** (argu
 The workflow's command-line tool is `node "${CLAUDE_SKILL_DIR}/../../bmad-dev-workflow/bin/cli.js"`, called **the tool** below. Run it exactly in that form; it works the same in Bash and in PowerShell.
 
 - If the block above is empty or is not JSON, run the tool with `status "$key"` yourself and use its output. If it has an `error`, tell the user what it says and stop.
+- If it has `sandbox`, this story lives in its own Docker sandbox and you are outside it. Read `${CLAUDE_SKILL_DIR}/sandbox.md` and follow that file instead of the phases below.
+- If `inSandbox` is true, you are the Claude inside the sandbox. Follow the phases below with the changes under "Inside a sandbox".
 - If it has `enterWorktree`, this story has its own git worktree and this session is somewhere else. Switch this session into that path with the EnterWorktree tool (load it with ToolSearch if it is a deferred tool), run the tool with `status "$key"` again from there, and carry on with that state. If you have no EnterWorktree tool, tell the user to start Claude Code in that folder and stop.
 - If `needsWorktree` is true, tell the user to run `/story-worktree $key` first, then `/clear` and `/story $key`. Stop there, unless the user says to work on a plain branch in this checkout.
 
@@ -35,6 +37,16 @@ The workflow's command-line tool is `node "${CLAUDE_SKILL_DIR}/../../bmad-dev-wo
 - Use BMAD's own skills for BMAD's work: `bmad-build`, `bmad-code-review`, `bmad-walkthrough` (with a `bmad-method:` prefix if BMAD is installed as a plugin). Do not use the deprecated `bmad-create-story` or `bmad-dev-story`. Follow each BMAD skill's own steps and checkpoints exactly.
 - When you start a subagent, wait for its result before the next step. If it runs in the background, end your turn and continue when its result arrives.
 - Report honestly. If a step failed or was skipped, say so.
+
+## Inside a sandbox
+
+Only when `inSandbox` is true. The user talks to you through another session on their computer, which passes messages both ways.
+
+- You have no access to Jira or GitHub, and hooks block pushes. The other session does those steps. Do not look for a way around it.
+- Ask questions as plain text at the end of your reply, with every option written out, then end your turn. The answer arrives as the next message.
+- Phase A: if `intentFile` is missing, stop and say so. In step 6, do not open the guide; say it is ready. In step 7, the user runs `bdw approve $key` on their own computer, and the choice "Approve and stop" reaches you as a message.
+- Phase C: skip step 6 (Jira) and stop after the PR text in step 7, without waiting for "Why" and "What changed". Commit any fixes. Say that the story is ready to be pushed.
+- Phase D: the `pr` command shows what the other session read from GitHub, and failed CI logs are in `.story/$key/ci-*.log`. Do steps 3 to 6, commit with a message ending `Refs: $key`, and stop before the push.
 
 ## Phase A: story to approved spec
 

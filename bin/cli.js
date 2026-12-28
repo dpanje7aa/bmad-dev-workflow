@@ -10,6 +10,8 @@ const inst = require('../lib/install');
 const review = require('../lib/review');
 const worktree = require('../lib/worktree');
 const prs = require('../lib/pr');
+const sandbox = require('../lib/sandbox');
+const guest = require('../lib/guest');
 
 const HELP = `bmad-dev-workflow: Jira story to pull request for BMAD v6 projects in Claude Code
 
@@ -18,16 +20,31 @@ Once per computer:
   uninstall [--claude-dir DIR] Remove them again
 
 Once per project (run inside the repo, or use /story-init in Claude Code):
-  init [--force]               Detect the repo's tooling and write its config
+  init [--force] [--sandbox]   Detect the repo's tooling and write its config.
+                               --sandbox: run every new story in its own Docker sandbox
   doctor                       Check that everything the workflow needs is present
   config                       Print the path of this project's config file
 
 Per story:
-  worktree KEY [--slug WORDS] [--setup]
-                               Create the story's git worktree and branch (used by /story-worktree)
+  worktree KEY [--slug WORDS] [--setup] [--sandbox | --no-sandbox]
+                               Create the story's git worktree, or its Docker sandbox when the
+                               project uses them (used by /story-worktree)
   status [KEY]                 Show where a story is (used by /story)
   pr [KEY]                     Read the story's pull request: CI checks, Copilot, Sonar, comments
   approve KEY [SPEC]           Record YOUR approval of the spec. Run it yourself, in a terminal.
+
+Per story in a Docker sandbox (used by /story, or run them yourself):
+  sandbox open KEY             Work in the sandbox directly, in this terminal
+  sandbox run KEY [--message TEXT]
+                               Start the current phase in the sandbox, or answer its last question
+  sandbox diff KEY             Show the story's changes, committed or not
+  sandbox fetch KEY            Bring the story's commits into this checkout as a local branch
+  sandbox push KEY [--allow-protected]
+                               Push what the last fetch brought, if the approval still holds
+  sandbox put KEY FILE         Copy a file into the story's .story/KEY folder
+  sandbox get KEY NAME         Copy a file from there into .story/KEY here
+  sandbox pr-url KEY URL       Record the story's pull request
+  sandbox rm KEY [--force]     Remove the sandbox, after saving its commits here
 `;
 
 function args() {
@@ -38,6 +55,10 @@ function args() {
     else if (argv[i] === '--force') out.force = true;
     else if (argv[i] === '--slug') out.slug = argv[++i];
     else if (argv[i] === '--setup') out.setup = true;
+    else if (argv[i] === '--sandbox') out.sandbox = true;
+    else if (argv[i] === '--no-sandbox') out.sandbox = false;
+    else if (argv[i] === '--message') out.message = argv[++i];
+    else if (argv[i] === '--allow-protected') out.allowProtected = true;
     else out._.push(argv[i]);
   }
   return out;
@@ -88,6 +109,10 @@ function cmdInit(a) {
   let wrote = false;
   if (!fs.existsSync(cfgPath) || a.force) { c.writeFile(cfgPath, JSON.stringify(config, null, 2) + '\n'); wrote = true; }
   const current = c.readJson(cfgPath);
+  if (a.sandbox !== undefined) {
+    current.sandbox = { ...sandbox.DEFAULT_SANDBOX, ...(current.sandbox || {}), enabled: a.sandbox };
+    c.writeFile(cfgPath, JSON.stringify(current, null, 2) + '\n');
+  }
 
   // Keep the workflow's working files out of git without touching .gitignore.
   let common = c.git(root, 'rev-parse', '--git-common-dir');
@@ -131,6 +156,7 @@ What the gate will run (edit the config file to change any of this):
   protected      : ${(current.protected || []).join(', ') || '(none)'}
   PR template    : ${current.prTemplate || '(none: the built-in format is used)'}
   worktrees      : ${wc.enabled ? `one per story under ${wc.dir}/<KEY>; setup: ${wc.setup.map((x) => x.run).join(' ; ') || '(none: add your install command)'}` : 'off (stories use a branch in this checkout)'}
+  sandbox        : ${(current.sandbox || {}).enabled ? `on: each new story gets a clone under ${sandbox.sandboxConfig({ main, config: current }).dir} and its own Docker sandbox` : 'off (turn on with: init --sandbox)'}
   /code-review   : medium for a change of up to ${rc.smallDiff.maxLines} lines in ${rc.smallDiff.maxFiles} files that touches nothing sensitive, otherwise high
   Ponytail review: ${pony.found ? `found (${pony.invoke})` : 'NOT installed. Install it yourself; the review step will tell you when it is missing.'}
 ${notes.length ? `\nCheck these:\n${notes.map((n) => `  - ${n}`).join('\n')}\n` : ''}`);
@@ -189,6 +215,13 @@ function cmdStatus(a) {
   if (!ctx) { console.log(JSON.stringify({ error: 'Project not initialised. Run /story-init first.' }, null, 2)); return; }
   const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
   if (!key) { console.log(JSON.stringify({ error: 'No Jira key given and the current branch has none. Usage: /story PROJ-123' }, null, 2)); return; }
+  // A story in a Docker sandbox: this session drives it from outside.
+  if (sandbox.find(ctx, key)) {
+    let st;
+    try { st = sandbox.status(ctx, key); } catch (e) { st = { key, error: e.message }; }
+    console.log(JSON.stringify(st, null, 2));
+    return;
+  }
   // A story that has its own worktree is worked on there, not here.
   const wt = worktree.findStoryWorktree(ctx, key);
   if (wt && worktree.real(wt.path) !== worktree.real(ctx.root)) {
@@ -200,7 +233,9 @@ function cmdStatus(a) {
   }
   const st = storyStatus(ctx, key);
   const wcfg = worktree.worktreeConfig(ctx);
-  st.needsWorktree = wcfg.enabled && !wt && !st.onStoryBranch;
+  const inside = fs.existsSync(c.sandboxMarkerPath());
+  if (inside) st.inSandbox = true;
+  st.needsWorktree = !inside && (wcfg.enabled || !!(ctx.config.sandbox || {}).enabled) && !wt && !st.onStoryBranch;
   if (st.needsWorktree) st.next = `No worktree for ${key} yet. The user runs /story-worktree ${key} first, then /clear and /story ${key}.`;
   console.log(JSON.stringify(st, null, 2));
 }
@@ -209,7 +244,16 @@ function cmdWorktree(a) {
   const ctx = needContext();
   const key = c.keyFromText((a._[0] || '').toUpperCase());
   if (!key) fail('Usage: bdw worktree PROJ-123 [--slug "short words"] [--setup]');
-  const r = worktree.create(ctx, key, a.slug || a._.slice(1).join(' '));
+  const slug = a.slug || a._.slice(1).join(' ');
+  const useSandbox = a.sandbox === undefined ? !!(ctx.config.sandbox || {}).enabled : a.sandbox;
+  // A story stays where it was started, whatever the setting says now.
+  if (sandbox.find(ctx, key) || (useSandbox && !worktree.findStoryWorktree(ctx, key))) {
+    const r = sandbox.create(ctx, key, slug);
+    if (!r.error) r.next = `Sandbox ready. Drive ${key} from this checkout with /story ${key}.`;
+    console.log(JSON.stringify(r, null, 2));
+    process.exit(r.error ? 1 : 0);
+  }
+  const r = worktree.create(ctx, key, slug);
   if (r.error) { console.log(JSON.stringify(r, null, 2)); process.exit(1); }
   if (a.setup) {
     r.setupResults = (r.setup || []).map((step) => {
@@ -226,15 +270,54 @@ function cmdPr(a) {
   const ctx = needContext();
   const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
   if (!key) fail('Usage: bdw pr PROJ-123');
-  console.log(JSON.stringify(prs.snapshot(ctx, key), null, 2));
+  const file = path.join(s.storyDir(ctx, key), 'pr-snapshot.json');
+  if (fs.existsSync(c.sandboxMarkerPath())) { // no GitHub access in here: the host leaves its reading in this file
+    console.log(JSON.stringify(c.readJson(file) || { key, error: 'The pull request is read on the user\'s computer, and no reading was passed in yet.' }, null, 2));
+    return;
+  }
+  const rec = sandbox.find(ctx, key);
+  const snap = prs.snapshot(ctx, key, rec ? { url: rec.prUrl, branch: rec.branch } : {});
+  if (rec && !snap.error) c.writeFile(sandbox.safePath(rec, `.story/${key}/pr-snapshot.json`), JSON.stringify(snap, null, 2) + '\n');
+  console.log(JSON.stringify(snap, null, 2));
+}
+
+function cmdSandbox(a) {
+  const [sub, keyText, extra] = a._;
+  const ctx = needContext();
+  const key = c.keyFromText((keyText || '').toUpperCase());
+  const actions = {
+    run: () => sandbox.run(ctx, key, a.message),
+    fetch: () => sandbox.fetch(ctx, key),
+    push: () => sandbox.push(ctx, key, a.allowProtected),
+    put: () => sandbox.put(ctx, key, extra),
+    get: () => sandbox.get(ctx, key, extra),
+    'pr-url': () => sandbox.setPrUrl(ctx, key, extra),
+    rm: () => sandbox.remove(ctx, key, a.force),
+  };
+  if (!key || !(actions[sub] || ['open', 'diff'].includes(sub))) fail('Usage: bdw sandbox <open|run|diff|fetch|push|put|get|pr-url|rm> PROJ-123');
+  if (sub === 'open') process.exit(sandbox.open(ctx, key));
+  if (sub === 'diff') { process.stdout.write(sandbox.diff(ctx, key)); return; }
+  const r = actions[sub]();
+  console.log(JSON.stringify(r, null, 2));
+  if (r.error) process.exitCode = 1;
+}
+
+// Called by the host inside the sandbox; not for people.
+function cmdGuest(run) {
+  const r = run();
+  console.log(JSON.stringify(r));
+  if (r.error) process.exitCode = 1;
 }
 
 function cmdApprove(a) {
   let ctx = needContext();
   const key = c.keyFromText((a._[0] || '').toUpperCase()) || ctx.key;
   if (!key) fail('Usage: bdw approve PROJ-123 [path/to/spec.md]');
-  // The spec lives in the story's worktree; let the user approve from any folder of the repo.
-  const wt = worktree.findStoryWorktree(ctx, key);
+  if (fs.existsSync(c.sandboxMarkerPath())) fail(`Approve on your own computer, not in the sandbox: bdw approve ${key}`);
+  // The spec lives in the story's sandbox clone or worktree; let the user approve from any folder of the repo.
+  const rec = sandbox.find(ctx, key);
+  if (rec) ctx = sandbox.cloneCtx(ctx, sandbox.need(ctx, key));
+  const wt = rec ? null : worktree.findStoryWorktree(ctx, key);
   if (wt && worktree.real(wt.path) !== worktree.real(ctx.root)) ctx = c.loadContext(wt.path) || ctx;
   if (!process.stdin.isTTY && process.env.BDW_ALLOW_NON_TTY !== '1') {
     fail('Approval must come from a person: run this in your own terminal, not through Claude.');
@@ -253,10 +336,13 @@ function cmdApprove(a) {
     spec = specs[0];
   }
   if (!spec.frozen) fail(`${spec.rel} has no <frozen-after-approval> block, so there is nothing to approve yet.`);
-  console.log(`Spec:   ${spec.rel}\nStatus: ${spec.status}\n\n----- what you are approving (the human-owned intent) -----\n${spec.frozen}\n-----------------------------------------------------------\n`);
+  console.log(`Spec:   ${spec.rel}\nStatus: ${spec.status}\n\n----- what you are approving (the human-owned intent) -----\n${sandbox.clean(spec.frozen)}\n-----------------------------------------------------------\n`);
   const finish = () => {
-    const rec = s.recordApproval(ctx, key, spec);
-    console.log(`Approved ${key}. Recorded at ${s.approvalPath(ctx, key)} (${rec.hash.slice(0, 12)}).\nIf this part of the spec changes later, the workflow stops until you approve again.`);
+    const approval = s.recordApproval(ctx, key, spec);
+    console.log(`Approved ${key}. Recorded at ${s.approvalPath(ctx, key)} (${approval.hash.slice(0, 12)}).\nIf this part of the spec changes later, the workflow stops until you approve again.`);
+    if (!rec) return;
+    const told = sandbox.guest(rec, ['sandbox-approve', key, approval.hash, approval.spec]);
+    if (told.error) fail(`Your approval is recorded here, but the sandbox could not be told: ${told.error}\nRun the same command again.`);
   };
   if (!process.stdin.isTTY) return finish();
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -284,6 +370,8 @@ function cmdDoctor(a) {
   try { hooksOk = JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')).hooks || {}).includes(inst.MARK); } catch { /* none */ }
   add(hooksOk, 'hooks registered in settings.json', 'run: bdw install');
   const root = c.repoRoot(process.cwd());
+  const project = root && c.loadContext(process.cwd());
+  if (project && (project.config.sandbox || {}).enabled) add(which(process.env.BDW_SBX || 'sbx'), 'Docker Sandboxes (sbx)', 'Windows: winget install -h Docker.sbx, then sbx login and sbx policy init balanced');
   if (!root) rows.push('  (not in a git repo: project checks skipped)');
   else {
     const ctx = c.loadContext(process.cwd());
@@ -312,6 +400,10 @@ function main() {
     case 'worktree': return cmdWorktree(a);
     case 'pr': return cmdPr(a);
     case 'approve': return cmdApprove(a);
+    case 'sandbox': return cmdSandbox(a);
+    case 'sandbox-setup': return cmdGuest(() => guest.setup(a._[0]));
+    case 'sandbox-check': return cmdGuest(() => guest.check(a._[0]));
+    case 'sandbox-approve': return cmdGuest(() => guest.approve(a._[0], a._[1], a._[2]));
     case 'doctor': return cmdDoctor(a);
     case 'config': return console.log(needContext().cfgPath);
     default: process.stdout.write(HELP); process.exit(cmd && cmd !== 'help' && cmd !== '--help' ? 1 : 0);
